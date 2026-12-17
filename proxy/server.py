@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 
 import endpoints
 import switch
-from compressor import RollingCompressor
+from compressor import RollingCompressor, SummarizerRateLimited, estimate_tokens
 
 class FlushRotatingHandler(logging.handlers.RotatingFileHandler):
     def emit(self, record):
@@ -154,6 +154,39 @@ FAILURE_COOLDOWN = int(os.environ.get("ROLLING_CONTEXT_FAILURE_COOLDOWN") or "30
 # entry — which is why only ~21% of eligible requests were ever injected (#8).
 MAX_CONCURRENT_COMPACTIONS = max(
     1, int(os.environ.get("ROLLING_CONTEXT_MAX_CONCURRENT") or "4"))
+# Never forward a request estimated above this many tokens (0 = no ceiling).
+# When compression kept failing, the full history went upstream instead —
+# measured at 980K-997K tokens a request, each a cache write. Over the ceiling
+# the proxy answers "prompt is too long" itself, which Claude Code meets with
+# its own reactive compaction, and starts a compression for the next turn.
+# The estimate over-reads (see compressor.estimate_tokens), so 800K estimated
+# is ~700K real: past anything a working rolling-context session reaches,
+# under a 1M window. The cost: a 1M-window session between ~700K and 1M real
+# tokens that upstream would accept is refused instead; raise the ceiling (or
+# set 0) if that matters more than the runaway-cost bound.
+FORWARD_CEILING = int(os.environ.get("ROLLING_CONTEXT_FORWARD_CEILING") or "800000")
+# A refusal only helps while a compression is on its way: Claude Code's own
+# compaction request carries the same history and is refused too. So a
+# conversation is refused at most this many times, for at most this many
+# seconds, before over-ceiling requests are forwarded as before the ceiling.
+CEILING_MAX_REFUSALS = int(os.environ.get("ROLLING_CONTEXT_CEILING_MAX_REFUSALS") or "6")
+CEILING_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_CEILING_MAX_WAIT") or "300")
+# Opt-in cold-wake compression. The prompt cache lives ~1h; the first request
+# after a longer idle re-writes the whole context at 1.25-2x. With COLD_GAP
+# set (seconds), such a request over COLD_MIN_TOKENS is compressed down to
+# COLD_TARGET before it is forwarded, so the cold write is small.
+COLD_GAP = int(os.environ.get("ROLLING_CONTEXT_COLD_GAP") or "0")
+COLD_TARGET = int(os.environ.get("ROLLING_CONTEXT_COLD_TARGET") or str(TARGET_TOKENS // 2))
+COLD_MIN_TOKENS = int(os.environ.get("ROLLING_CONTEXT_COLD_MIN_TOKENS") or str(TRIGGER_TOKENS))
+# The cold request waits at most this long for its compression; after that it
+# is forwarded as-is and the compression lands for the next turn as usual.
+COLD_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_COLD_MAX_WAIT") or "90")
+# Opt-in: report the tokens compression removed back to Claude Code (as cache
+# reads in the response usage). Claude Code otherwise only ever sees the
+# compressed size, so its own auto-compact never fires while the transcript it
+# holds and re-sends grows without bound (seen: 2,580 messages, 3.1M chars).
+REPORT_REAL_USAGE = (os.environ.get("ROLLING_CONTEXT_REPORT_REAL_USAGE") or "").lower() in (
+    "1", "true", "yes", "on")
 
 ssl_ctx = endpoints.outbound_ssl_context()
 _parsed_upstream = urlparse(UPSTREAM_URL)
@@ -499,8 +532,11 @@ def _validate_tool_pairs(messages: list) -> list:
 # Failure timestamps per conversation, not one global clock. The global version
 # meant a single rate-limited conversation put every other conversation on the
 # machine into a FAILURE_COOLDOWN-long silence (#8).
-_compression_failures = {}          # conversation key -> time.time() of failure
+_compression_failures = {}          # conversation key -> time.time() the cooldown ends
 _failure_lock = threading.Lock()
+# Conversation key -> time.time() of its last /v1/messages request, for COLD_GAP.
+_last_seen = {}
+_last_seen_lock = threading.Lock()
 
 # Injection accounting, so "is this thing actually working?" is answerable from
 # the log at INFO instead of requiring DEBUG and a transcript scrape (#8).
@@ -544,20 +580,30 @@ def _conversation_key(session_id: str, msg_hashes: list) -> str:
     return "msg:" + head
 
 
-def _note_compression_failure(owner: str):
+def _note_compression_failure(owner: str, cooldown: float = None):
     now = time.time()
     with _failure_lock:
-        _compression_failures[owner] = now
+        _compression_failures[owner] = now + (FAILURE_COOLDOWN if cooldown is None else cooldown)
         if len(_compression_failures) > 512:
-            cutoff = now - FAILURE_COOLDOWN
-            for k in [k for k, v in _compression_failures.items() if v < cutoff]:
+            for k in [k for k, v in _compression_failures.items() if v < now]:
                 _compression_failures.pop(k, None)
 
 
 def _cooldown_remaining(owner: str) -> float:
     with _failure_lock:
-        failed_at = _compression_failures.get(owner, 0.0)
-    return FAILURE_COOLDOWN - (time.time() - failed_at)
+        until = _compression_failures.get(owner, 0.0)
+    return until - time.time()
+
+
+def _seconds_since_last_request(convo_key: str):
+    """Record this request; return the idle gap before it (None on first sight)."""
+    now = time.time()
+    with _last_seen_lock:
+        previous = _last_seen.get(convo_key)
+        _last_seen[convo_key] = now
+        if len(_last_seen) > 512:
+            _last_seen.pop(next(iter(_last_seen)))
+    return None if previous is None else now - previous
 
 
 # Wall-clock time of the last compression injection — the moment old messages
@@ -567,12 +613,14 @@ _last_injection_ts = 0.0
 
 
 def _do_background_compression(entry: dict, messages: list, auth_headers: dict,
-                               real_token_count: int = None, payload: dict = None):
+                               real_token_count: int = None, payload: dict = None,
+                               target_tokens: int = None, cache_prefix: bool = True):
     """Compress messages. Key = hashes of messages that were summarized (not kept verbatim)."""
     log.info(f"[BG] Starting compression of {len(messages)} messages...")
     try:
         compressed = compressor.compress(messages, auth_headers,
-                                         real_token_count=real_token_count, payload=payload)
+                                         real_token_count=real_token_count, payload=payload,
+                                         target_tokens=target_tokens, cache_prefix=cache_prefix)
         if compressed is None:
             # Nothing worth compressing — don't leave an empty entry behind
             store.remove(entry)
@@ -603,13 +651,313 @@ def _do_background_compression(entry: dict, messages: list, auth_headers: dict,
         )
     except Exception as e:
         owner = entry.get("owner") or ""
-        _note_compression_failure(owner)
+        # Still rate limited after retrying: wait as long as upstream asked.
+        cooldown = FAILURE_COOLDOWN
+        if isinstance(e, SummarizerRateLimited) and e.retry_after:
+            cooldown = max(FAILURE_COOLDOWN, e.retry_after)
+        _note_compression_failure(owner, cooldown)
         log.error(
             f"[BG] Compression failed (this conversation cools down "
-            f"{FAILURE_COOLDOWN}s; others are unaffected): {e}",
+            f"{cooldown:.0f}s; others are unaffected): {e}",
             exc_info=True,
         )
         entry["pending"] = None
+
+
+def _promote_pending():
+    for entry in store.compressions:
+        if entry["pending"] is not None:
+            entry["prefix"] = entry["pending"]
+            entry["original_hashes"] = entry["pending_hashes"]
+            entry["pending"] = None
+            entry["pending_hashes"] = None
+            log.info(
+                f"[MSG] Compression promoted: {len(entry['prefix'])} prefix messages "
+                f"replacing {len(entry['original_hashes'])} originals"
+            )
+
+
+def _inject(messages: list, msg_hashes: list):
+    """Swap the stored summary in for the history it covers.
+
+    Returns the rewritten message list, or None when no stored compression
+    matches (or one matches but no longer makes the request smaller — it is
+    dropped then)."""
+    match, match_end = store.find_match(msg_hashes, messages)
+    if not (match and match["prefix"] is not None and match_end > 0):
+        return None
+    # Replace everything up to match_end with the prefix
+    # (prefix contains summary of everything before it)
+    new_messages = messages[match_end:]
+
+    # Strip cache_control from injected prefix messages ONLY.
+    # The verbatim tail keeps Claude Code's cache_control breakpoints —
+    # stripping those disabled prompt caching entirely, so every request
+    # after the first injection paid full input-token cost (issue #1/#4).
+    for msg in match["prefix"]:
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    block.pop("cache_control", None)
+
+    merged = _validate_tool_pairs(match["prefix"] + new_messages)
+    # The same estimate the forward ceiling uses: a char count ignores images
+    # and PDFs, so it could drop a summary that removed one.
+    before, after = estimate_tokens(messages), estimate_tokens(merged)
+    if after >= before:
+        log.info(
+            f"[MSG] Compression no longer helps: "
+            f"merged=~{after:,} >= current=~{before:,} tokens, removing"
+        )
+        store.remove(match)
+        return None
+    log.info(
+        f"[MSG] Injecting: ~{before:,} -> ~{after:,} tokens "
+        f"({len(messages)} -> {len(merged)} messages, "
+        f"replaced 0-{match_end} with {len(match['prefix'])} prefix "
+        f"+ {len(new_messages)} new)"
+    )
+    return merged
+
+
+# Admission is check-then-start; without one lock two requests can both see a
+# free slot and both start a worker.
+_admission_lock = threading.Lock()
+
+
+def _start_compression(convo_key: str, current_messages: list, auth_headers: dict,
+                       tokens: int, payload: dict, reason: str, **kwargs):
+    """The one admission path for every compression (post-response, forward
+    ceiling, cold wake): start a worker unless this conversation is already
+    compressing, cooling down, or the machine is at its ceiling.
+
+    Returns the new store entry (its "thread" is the running worker), or None
+    when skipped. A slot is held exactly while that thread is alive."""
+    with _admission_lock:
+        live = [e for e in store.compressions
+                if e["thread"] is not None and e["thread"].is_alive()]
+        # Per conversation, not process-global. The old check scanned
+        # every entry in the store, so ANY conversation compacting
+        # blocked ALL others — and did so via a bare `pass`, with no log
+        # line, which is why it never showed up in anyone's logs. Most
+        # conversations never won the race, never got a compression
+        # entry, and so never had anything to inject on later turns (#8).
+        mine_compressing = any(e.get("owner") == convo_key for e in live)
+        in_flight = len(live)
+        # A conversation with no usable compression yet is paying full
+        # context cost on every single turn, and it is precisely the one
+        # a busy machine starves: it always arrives to find the slots
+        # taken. So the cap applies to REFRESHES only, and cold starts
+        # are admitted up to a hard ceiling. Making the cap absolute
+        # reintroduced #8 in a new form — measured: with 5 other
+        # conversations running, the sixth never compressed at all.
+        # "Usable" means this request carries an injected summary, not that
+        # the store holds one for this key: after a rewind the stored chain
+        # no longer matches, and the request is as cold as a new one.
+        has_usable = compressor._has_summary(current_messages)
+        cooldown_left = _cooldown_remaining(convo_key)
+        if mine_compressing:
+            log.info(f"{reason}, but this conversation is already "
+                     f"compressing — skipping")
+            return None
+        if in_flight >= MAX_CONCURRENT_COMPACTIONS * 2:
+            log.info(
+                f"{reason}, but {in_flight} compactions are in "
+                f"flight (hard ceiling {MAX_CONCURRENT_COMPACTIONS * 2}) "
+                f"— skipping. Raise ROLLING_CONTEXT_MAX_CONCURRENT if "
+                f"this is frequent."
+            )
+            return None
+        if in_flight >= MAX_CONCURRENT_COMPACTIONS and has_usable:
+            log.info(
+                f"{reason}, but {in_flight} compactions are in "
+                f"flight (cap {MAX_CONCURRENT_COMPACTIONS}) and this "
+                f"conversation already has a summary — deferring refresh"
+            )
+            return None
+        if cooldown_left > 0:
+            log.info(f"{reason}, but this conversation's last "
+                     f"compression failed — cooling down another {cooldown_left:.0f}s")
+            return None
+        log.info(f"{reason} — compressing")
+        entry = store.add()
+        entry["owner"] = convo_key
+        t = threading.Thread(
+            target=_do_background_compression,
+            args=(entry, current_messages, auth_headers),
+            kwargs=dict(real_token_count=tokens, payload=payload, **kwargs),
+            daemon=True,
+        )
+        entry["thread"] = t
+        t.start()
+    return entry
+
+
+def _maybe_compress(convo_key: str, current_messages: list, auth_headers: dict,
+                    total_input: int, payload: dict):
+    """Start a background compression for this conversation if admitted."""
+    _start_compression(convo_key, current_messages, auth_headers, total_input, payload,
+                       f"[MSG] API reported {total_input:,} tokens (trigger: {TRIGGER_TOKENS:,})")
+
+
+def _compress_cold(convo_key: str, current_messages: list, auth_headers: dict,
+                   tokens: int, payload: dict) -> bool:
+    """Compress synchronously, before a cold-wake request is forwarded.
+
+    The prompt cache has expired, so the summarize call skips our cache
+    breakpoint and the request after it re-writes a small context instead of
+    the whole one. True when a new compression was stored."""
+    entry = _start_compression(
+        convo_key, current_messages, auth_headers, tokens, payload,
+        f"[COLD] {tokens:,} tokens after an idle gap (target {COLD_TARGET:,})",
+        target_tokens=COLD_TARGET, cache_prefix=False)
+    if entry is None:
+        return False
+    t = entry["thread"]
+    t.join(COLD_MAX_WAIT)
+    if t.is_alive():
+        log.info(f"[COLD] compression still running after {COLD_MAX_WAIT:.0f}s — "
+                 f"forwarding as-is; it applies from the next turn")
+        return False
+    # Another request may already have promoted the result to prefix.
+    return entry.get("pending") is not None or entry.get("prefix") is not None
+
+
+# Conversation key -> (refusals, time.time() of the first) since it last sent a
+# turn under the forward ceiling.
+_ceiling_refusals = {}
+_ceiling_lock = threading.Lock()
+
+
+def _is_compressing(convo_key: str) -> bool:
+    return any(e.get("owner") == convo_key and e["thread"] is not None
+               and e["thread"].is_alive() for e in list(store.compressions))
+
+
+def _refuse_over_ceiling(convo_key: str, current_messages: list, auth_headers: dict,
+                         tokens: int, payload: dict) -> bool:
+    """Decide an over-ceiling turn: True = answer prompt-too-long, False = forward.
+
+    Refuse only while a compression for this conversation is running or starts
+    now, and at most CEILING_MAX_REFUSALS times / CEILING_MAX_WAIT seconds.
+    Otherwise (compression failed, cooling down, not admitted, or the cap is
+    spent) every turn — Claude Code's own compaction included — would 400
+    forever, so forward instead."""
+    now = time.time()
+    with _ceiling_lock:
+        count, first = _ceiling_refusals.get(convo_key, (0, now))
+    if count >= CEILING_MAX_REFUSALS or now - first >= CEILING_MAX_WAIT:
+        log.error(
+            f"[MSG] ~{tokens:,} tokens is over the forward ceiling ({FORWARD_CEILING:,}), "
+            f"but this conversation was already refused {count}x over {now - first:.0f}s "
+            f"with no compression landing — FORWARDING ANYWAY (full cost)"
+        )
+        return False
+    reason = f"[MSG] ~{tokens:,} tokens is over the forward ceiling ({FORWARD_CEILING:,})"
+    started = (len(current_messages) >= 6 and _start_compression(
+        convo_key, current_messages, auth_headers, tokens, payload, reason) is not None)
+    if not (started or _is_compressing(convo_key)):
+        log.error(
+            f"{reason}, but no compression can run for this conversation (failed, "
+            f"cooling down, not admitted, or too short) — FORWARDING ANYWAY (full cost)"
+        )
+        return False
+    with _ceiling_lock:
+        _ceiling_refusals[convo_key] = (count + 1, first)
+        if len(_ceiling_refusals) > 512:
+            _ceiling_refusals.pop(next(iter(_ceiling_refusals)))
+    log.error(
+        f"{reason} — not forwarding (refusal {count + 1}/{CEILING_MAX_REFUSALS}); "
+        f"answering prompt-too-long so Claude Code compacts while this conversation compresses"
+    )
+    return True
+
+
+def _too_long_error(tokens: int) -> bytes:
+    """Anthropic's own prompt-too-long error, numbers included: Claude Code
+    parses "N tokens > M" from it to decide how much its compaction drops."""
+    return json.dumps({"type": "error", "error": {
+        "type": "invalid_request_error",
+        "message": (f"prompt is too long: {tokens} tokens > {FORWARD_CEILING} maximum "
+                    f"(rolling-context forward ceiling; compressing this conversation)"),
+    }}).encode()
+
+
+def _lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+class _UsageRewriter:
+    """Adds hidden_tokens to cache_read_input_tokens in a streamed response.
+
+    Works on whole SSE events (split on blank lines) and only re-encodes
+    message_start / message_delta; every other byte passes through as-is.
+    """
+
+    def __init__(self, hidden_tokens: int):
+        self.hidden = hidden_tokens
+        self._pending = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        # SSE lines may end in CRLF, CR or LF; normalize to LF so events split
+        # on one delimiter. A trailing CR may be half of a CRLF, so hold it.
+        data = self._pending + chunk
+        held = b""
+        if data.endswith(b"\r"):
+            data, held = data[:-1], b"\r"
+        data = _lf(data)
+        end = data.rfind(b"\n\n")
+        if end < 0:
+            self._pending = data + held
+            return b""
+        done, self._pending = data[:end + 2], data[end + 2:] + held
+        return self._rewrite(done)
+
+    def flush(self) -> bytes:
+        # At EOF a held CR ends its line, which can complete a last event.
+        rest, self._pending = _lf(self._pending), b""
+        end = rest.rfind(b"\n\n")
+        if end < 0:
+            return rest
+        return self._rewrite(rest[:end + 2]) + rest[end + 2:]
+
+    def _rewrite(self, done: bytes) -> bytes:
+        """Whole LF-delimited events, with usage adjusted where it applies."""
+        if b'"message_start"' not in done and b'"message_delta"' not in done:
+            return done
+        return b"".join(self._event(e + b"\n\n") for e in done[:-2].split(b"\n\n"))
+
+    def _event(self, event: bytes) -> bytes:
+        lines = event.split(b"\n")
+        # SSE joins an event's data fields with newlines; a gateway may split
+        # one JSON payload across several. The space after the colon is optional.
+        data_at = [i for i, line in enumerate(lines) if line.startswith(b"data:")]
+        if not data_at:
+            return event
+        payload = b"\n".join(
+            lines[i][6:] if lines[i][5:6] == b" " else lines[i][5:] for i in data_at)
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return event
+        kind = data.get("type") if isinstance(data, dict) else None
+        if kind == "message_start":
+            usage = (data.get("message") or {}).get("usage")
+        elif kind == "message_delta":
+            usage = data.get("usage")
+            # A delta without the field leaves Claude Code on the start value.
+            if not isinstance(usage, dict) or "cache_read_input_tokens" not in usage:
+                usage = None
+        else:
+            usage = None
+        if not isinstance(usage, dict):
+            return event
+        usage["cache_read_input_tokens"] = (
+            (usage.get("cache_read_input_tokens") or 0) + self.hidden)
+        lines[data_at[0]] = b"data: " + json.dumps(data).encode()
+        drop = set(data_at[1:])
+        return b"\n".join(line for i, line in enumerate(lines) if i not in drop)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -791,6 +1139,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "total_tokens_saved": compressor.total_tokens_saved,
             "stored_compressions": len(store.compressions),
             "active_compressions": active,
+            # Entries holding a result (pending or promoted). A failed worker
+            # leaves an entry behind too, so stored_compressions can't say this.
+            "ready_compressions": sum(
+                1 for e in store.compressions
+                if e["pending"] is not None or e["prefix"] is not None),
             # In-flight client requests (streams included). The start hook
             # refuses to replace a proxy while this is non-zero.
             "active_requests": _inflight,
@@ -878,74 +1231,67 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 f"untouched ({len(store.compressions)} compression(s) kept for later)"
             )
 
-        # Promote any pending compressions
-        for entry in store.compressions:
-            if entry["pending"] is not None:
-                entry["prefix"] = entry["pending"]
-                entry["original_hashes"] = entry["pending_hashes"]
-                entry["pending"] = None
-                entry["pending_hashes"] = None
-                log.info(
-                    f"[MSG] Compression promoted: {len(entry['prefix'])} prefix messages "
-                    f"replacing {len(entry['original_hashes'])} originals"
-                )
+        _promote_pending()
 
         # Scan: do any stored compressions match this request's messages?
         # Skipped entirely while off — find_match is also the only caller that
         # prunes no-longer-helpful entries, so not running it keeps the store
         # exactly as it was.
-        match, match_end = (None, -1) if disabled else store.find_match(msg_hashes, messages)
-        injected = False
-
-        if match and match["prefix"] is not None and match_end > 0:
-            # Replace everything up to match_end with the prefix
-            # (prefix contains summary of everything before it)
-            new_messages = messages[match_end:]
-
-            # Strip cache_control from injected prefix messages ONLY.
-            # The verbatim tail keeps Claude Code's cache_control breakpoints —
-            # stripping those disabled prompt caching entirely, so every request
-            # after the first injection paid full input-token cost (issue #1/#4).
-            for msg in match["prefix"]:
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict):
-                            block.pop("cache_control", None)
-
-            merged = match["prefix"] + new_messages
-            merged = _validate_tool_pairs(merged)
-
-            merged_chars = compressor._count_chars(merged)
-            if merged_chars < msg_chars:
-                log.info(
-                    f"[MSG] Injecting: {msg_chars:,} -> {merged_chars:,} chars "
-                    f"({len(messages)} -> {len(merged)} messages, "
-                    f"replaced 0-{match_end} with {len(match['prefix'])} prefix "
-                    f"+ {len(new_messages)} new)"
-                )
-                payload["messages"] = merged
-                msg_chars = merged_chars
-                injected = True
-                global _last_injection_ts
-                _last_injection_ts = time.time()
-            else:
-                log.info(
-                    f"[MSG] Compression no longer helps: "
-                    f"merged={merged_chars:,} >= current={msg_chars:,} chars, removing"
-                )
-                store.remove(match)
-                match = None
+        global _last_injection_ts
+        merged = None if disabled else _inject(messages, msg_hashes)
+        injected = merged is not None
+        if injected:
+            payload["messages"] = merged
+            msg_chars = compressor._count_chars(merged)
 
         # Save current state for post-response compression trigger
         current_messages = payload.get("messages", messages)
+        convo_key = _conversation_key(session_id, msg_hashes)
+        body = json.dumps(payload).encode()
+        out_tokens = estimate_tokens(current_messages, len(body))
+        # count_tokens asks for a number; it is never a turn to bound, and it
+        # must not reset the idle clock a cold wake is measured by.
+        is_turn = not disabled and urlparse(self.path).path != "/v1/messages/count_tokens"
+        idle_gap = _seconds_since_last_request(convo_key) if is_turn else None
+
+        if (is_turn and COLD_GAP and idle_gap is not None and idle_gap > COLD_GAP
+                and out_tokens > COLD_MIN_TOKENS):
+            if _compress_cold(convo_key, current_messages, auth_headers, out_tokens, payload):
+                _promote_pending()
+                merged = _inject(messages, msg_hashes)
+                if merged is not None:
+                    payload["messages"] = current_messages = merged
+                    msg_chars = compressor._count_chars(merged)
+                    injected = True
+                    body = json.dumps(payload).encode()
+                    out_tokens = estimate_tokens(current_messages, len(body))
+
+        over_ceiling = is_turn and FORWARD_CEILING and out_tokens > FORWARD_CEILING
+        if is_turn and not over_ceiling:
+            with _ceiling_lock:
+                _ceiling_refusals.pop(convo_key, None)
+        if over_ceiling and _refuse_over_ceiling(
+                convo_key, current_messages, auth_headers, out_tokens, payload):
+            error_body = _too_long_error(out_tokens)
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(error_body)))
+            self.end_headers()
+            self.wfile.write(error_body)
+            return
+
+        # Tokens compression hid from Claude Code, for REPORT_REAL_USAGE.
+        hidden_tokens = 0
+        if REPORT_REAL_USAGE and injected and is_streaming:
+            # Both sides serialized alike, so client JSON formatting and the
+            # request's other fields do not count as removed context.
+            hidden_tokens = max(0, estimate_tokens(messages) - estimate_tokens(current_messages))
 
         # Cache-integrity sentinel: compare what we are about to send against
         # what this conversation sent last turn. Keyed like concurrency
         # accounting — on the ORIGINAL incoming head hash, which is stable for
         # the life of a transcript even after injection rewrites the payload.
         sent_hashes = msg_hashes if not injected else _hash_messages(current_messages)
-        convo_key = _conversation_key(session_id, msg_hashes)
         cache_expectation = "first"
         with _last_sent_lock:
             prev_sent = _last_sent.get(convo_key)
@@ -994,7 +1340,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 _last_sent.pop(next(iter(_last_sent)))
 
         # Forward request — strip Accept-Encoding so we get plain text SSE
-        body = json.dumps(payload).encode()
         headers = _forward_headers(req_headers, body, strip_encoding=True)
 
         log.info(f"[MSG] Forwarding to {UPSTREAM_URL}{self.path} ({len(body):,} bytes)")
@@ -1006,7 +1351,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
 
             log.info(f"[MSG] Upstream response: {resp.status} {resp.reason}")
+            if injected and resp.status == 200:
+                # Old messages left the model's context only once upstream
+                # took the rewritten turn.
+                _last_injection_ts = time.time()
 
+            rewriter = _UsageRewriter(hidden_tokens) if hidden_tokens and resp.status == 200 else None
             self.send_response(resp.status)
             resp_headers = resp.getheaders()
             log.debug(f"[MSG] Response headers: {resp_headers}")
@@ -1016,6 +1366,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if lower in ("connection", "transfer-encoding"):
                     continue
                 if lower == "content-length":
+                    if rewriter:
+                        continue  # the rewritten body is longer; close delimits it
                     has_content_length = True
                 self.send_header(key, value)
             if not has_content_length:
@@ -1029,15 +1381,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
             total_bytes = 0
             total_input = 0
             cache_read = None  # None = usage didn't report a cache split
+            if rewriter:
+                log.info(f"[MSG] Reporting {hidden_tokens:,} compressed-away tokens "
+                         f"to Claude Code as cache reads")
             while True:
                 chunk = resp.read1(8192)
                 if not chunk:
                     break
-                self.wfile.write(chunk)
-                self.wfile.flush()
                 total_bytes += len(chunk)
                 if is_streaming:
                     buffer += chunk
+                out = rewriter.feed(chunk) if rewriter else chunk
+                if out:
+                    self.wfile.write(out)
+                    self.wfile.flush()
+            if rewriter:
+                rest = rewriter.flush()
+                if rest:
+                    self.wfile.write(rest)
+                    self.wfile.flush()
 
             log.info(f"[MSG] Done streaming {total_bytes:,} bytes")
 
@@ -1111,12 +1473,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             conn.close()
 
-            # Fallback: estimate tokens from chars if SSE didn't provide usage
+            # Fallback: estimate tokens if SSE didn't provide usage (a 429, say).
+            # From the encoded body, not text chars: chars skip tool inputs,
+            # thinking and JSON structure, and read a ~1.5M-token request as
+            # 774K, which sized the keep ratio of the rescue compression wrong.
             if total_input == 0 and msg_chars > 0:
-                total_input = msg_chars // 4  # rough chars-to-tokens estimate
+                total_input = out_tokens
                 log.info(
-                    f"[MSG] No tokens from SSE, estimating from chars: "
-                    f"{msg_chars:,} chars -> ~{total_input:,} tokens"
+                    f"[MSG] No tokens from SSE, estimating from the request: "
+                    f"{len(body):,} bytes -> ~{total_input:,} tokens"
                 )
 
             # Sentinel verification: append-only requests must actually hit the
@@ -1158,72 +1523,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         f"rolling-context is OFF — not compressing"
                     )
             elif total_input > 0 and total_input > TRIGGER_TOKENS and len(current_messages) >= 6:
-                convo_key = _conversation_key(session_id, msg_hashes)
-                # Per conversation, not process-global. The old check scanned
-                # every entry in the store, so ANY conversation compacting
-                # blocked ALL others — and did so via a bare `pass`, with no log
-                # line, which is why it never showed up in anyone's logs. Most
-                # conversations never won the race, never got a compression
-                # entry, and so never had anything to inject on later turns (#8).
-                mine_compressing = any(
-                    e["thread"] is not None and e["thread"].is_alive()
-                    and e.get("owner") == convo_key
-                    for e in store.compressions
-                )
-                in_flight = sum(
-                    1 for e in store.compressions
-                    if e["thread"] is not None and e["thread"].is_alive()
-                )
-                # A conversation with no usable compression yet is paying full
-                # context cost on every single turn, and it is precisely the one
-                # a busy machine starves: it always arrives to find the slots
-                # taken. So the cap applies to REFRESHES only, and cold starts
-                # are admitted up to a hard ceiling. Making the cap absolute
-                # reintroduced #8 in a new form — measured: with 5 other
-                # conversations running, the sixth never compressed at all.
-                has_usable = any(
-                    e.get("owner") == convo_key and e.get("prefix") is not None
-                    for e in store.compressions
-                )
-                cooldown_left = _cooldown_remaining(convo_key)
-                if mine_compressing:
-                    log.info(
-                        "[MSG] Over trigger, but this conversation is already "
-                        "compressing — skipping"
-                    )
-                elif in_flight >= MAX_CONCURRENT_COMPACTIONS * 2:
-                    log.info(
-                        f"[MSG] Over trigger, but {in_flight} compactions are in "
-                        f"flight (hard ceiling {MAX_CONCURRENT_COMPACTIONS * 2}) "
-                        f"— skipping. Raise ROLLING_CONTEXT_MAX_CONCURRENT if "
-                        f"this is frequent."
-                    )
-                elif in_flight >= MAX_CONCURRENT_COMPACTIONS and has_usable:
-                    log.info(
-                        f"[MSG] Over trigger, but {in_flight} compactions are in "
-                        f"flight (cap {MAX_CONCURRENT_COMPACTIONS}) and this "
-                        f"conversation already has a summary — deferring refresh"
-                    )
-                elif cooldown_left > 0:
-                    log.info(
-                        f"[MSG] Over trigger but this conversation's last "
-                        f"compression failed — cooling down another {cooldown_left:.0f}s"
-                    )
-                else:
-                    log.info(
-                        f"[MSG] API reported {total_input:,} tokens (trigger: {TRIGGER_TOKENS:,}). "
-                        f"Compressing in background..."
-                    )
-                    entry = store.add()
-                    entry["owner"] = convo_key
-                    t = threading.Thread(
-                        target=_do_background_compression,
-                        args=(entry, current_messages, auth_headers),
-                        kwargs={"real_token_count": total_input, "payload": payload},
-                        daemon=True,
-                    )
-                    t.start()
-                    entry["thread"] = t
+                _maybe_compress(convo_key, current_messages, auth_headers, total_input, payload)
 
         except Exception as e:
             log.error(f"[MSG] Upstream error: {e}", exc_info=True)

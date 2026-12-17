@@ -18,6 +18,8 @@ Env:
                          summary injected falls back under the trigger the way a
                          real one does. A constant makes every conversation
                          demand compaction forever, which is not a real workload.
+  MOCK_COMPACTION_STATUS answer compaction requests with this HTTP error status
+                         (e.g. 500), so tests can make every compression fail
 """
 import json
 import os
@@ -31,6 +33,7 @@ BIG_INPUT = int(os.environ.get("MOCK_INPUT_TOKENS", "150000"))
 STRICT = os.environ.get("MOCK_STRICT") == "1"
 COMPACTION_DELAY = float(os.environ.get("MOCK_COMPACTION_DELAY", "0") or 0)
 TOKENS_FROM_SIZE = os.environ.get("MOCK_TOKENS_FROM_SIZE") == "1"
+COMPACTION_STATUS = int(os.environ.get("MOCK_COMPACTION_STATUS", "0") or 0)
 
 # Native prompt carries the first, the flattened fallback prompt the second.
 COMPACTION_MARKERS = ("housekeeping request from me", "context compressor")
@@ -40,6 +43,18 @@ SUMMARY_MARKER = "summary of our earlier conversation"
 def note(kind, detail):
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps({"kind": kind, "detail": detail}) + "\n")
+
+
+def has_breakpoint(payload):
+    """True when a cache_control field sits on a system block, a tool, or a
+    message content block — the places a breakpoint can go."""
+    blocks = list(payload.get("tools") or [])
+    if isinstance(payload.get("system"), list):
+        blocks += payload["system"]
+    for m in payload.get("messages") or []:
+        if isinstance(m.get("content"), list):
+            blocks += m["content"]
+    return any(isinstance(b, dict) and "cache_control" in b for b in blocks)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -75,6 +90,7 @@ class Handler(BaseHTTPRequestHandler):
             "convo_chars": len(json.dumps(msgs)),
             "compaction": is_compaction,
             "carries_summary": any(SUMMARY_MARKER in json.dumps(m) for m in msgs),
+            "cache_control": has_breakpoint(payload),
         })
 
         if STRICT:
@@ -89,6 +105,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if is_compaction and COMPACTION_DELAY:
             time.sleep(COMPACTION_DELAY)
+
+        if is_compaction and COMPACTION_STATUS:
+            self._send(COMPACTION_STATUS, "application/json", json.dumps({
+                "type": "error", "error": {"type": "api_error",
+                                           "message": "mock compaction failure"}}).encode())
+            return
 
         reply = ("SUMMARY: the conversation so far, densely compacted."
                  if is_compaction else "ok")
