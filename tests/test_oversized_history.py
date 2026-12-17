@@ -89,13 +89,16 @@ SLEEPS = []
 time.sleep = lambda s: SLEEPS.append(s)  # the retry loop must not really wait
 
 
-def payload_for(messages):
-    return {
+def payload_for(messages, thinking=None):
+    p = {
         "model": "claude-opus-5-5", "max_tokens": 32000, "stream": True,
         "system": [{"type": "text", "text": "You are Claude Code."}],
         "tools": [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}],
         "messages": messages,
     }
+    if thinking:
+        p["thinking"] = thinking
+    return p
 
 
 def chat_history(turns, size):
@@ -177,6 +180,24 @@ def main():
           FakeConn.sent[0]["messages"][0] == msgs[0])
     check("breakpoint placed for the cache read", has_cache_control(FakeConn.sent[0]))
     check("result is [summary, ack] + tail", out and compressor.SUMMARY_MARKER in out[0]["content"])
+
+    print("thinking enabled: summary max_tokens derived from budget_tokens, not fixed reserve")
+    msgs = chat_history(60, 2_000)
+    compressor.SUMMARIZE_MAX_TOKENS = 300_000
+    thinking_config = {"type": "enabled", "budget_tokens": 100_000}
+    p = payload_for(msgs, thinking_config)
+    reset()
+    out = rc.compress(msgs, {}, real_token_count=compressor.estimate_tokens(msgs), payload=p)
+    # With budget_tokens=100k, summary max_tokens will be max(16k, 100k+4k)=104k
+    # This should not cause the folded requests to exceed SUMMARIZE_MAX_TOKENS
+    check("folded with thinking enabled", len(FakeConn.sent) >= 1, len(FakeConn.sent))
+    worst = max(compressor.estimate_tokens(b) for b in FakeConn.sent)
+    check("every request within budget even with large thinking budget",
+          worst <= compressor.SUMMARIZE_MAX_TOKENS, worst)
+    check("thinking config passed through", FakeConn.sent[0].get("thinking") == thinking_config)
+    check("max_tokens reflects thinking budget", FakeConn.sent[0].get("max_tokens") >= 104_000,
+          FakeConn.sent[0].get("max_tokens"))
+    compressor.SUMMARIZE_MAX_TOKENS = 500_000
 
     print("history over the budget: folded in valid windows")
     compressor.SUMMARIZE_MAX_TOKENS = 40_000

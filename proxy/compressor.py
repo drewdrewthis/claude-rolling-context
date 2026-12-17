@@ -74,9 +74,8 @@ FALLBACK_MODEL = os.environ.get("ROLLING_CONTEXT_FALLBACK_MODEL") or "claude-son
 # this budget the history is summarized in windows instead, folding a running
 # summary forward (#14).
 SUMMARIZE_MAX_TOKENS = int(os.environ.get("ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS") or 500_000)
-# Room left in every window for the running summary (output is capped at 16K
-# tokens) plus the compaction prompt.
-_SUMMARY_ALLOWANCE = 20_000
+# Base for the summary output budget. Actual allowance depends on thinking config.
+_SUMMARY_BASE_MAX_TOKENS = 16_000
 # Rate limits on the summarize call are usually momentary. Retrying here beats
 # a cooldown during which the session goes upstream uncompressed.
 SUMMARIZE_RETRIES = int(os.environ.get("ROLLING_CONTEXT_SUMMARIZE_RETRIES") or 3)
@@ -91,6 +90,16 @@ _RETRY_STATUSES = (429, 529)
 # document trip the forward ceiling on its own.
 _IMAGE_TOKENS = 1600
 _DOCUMENT_BYTES_PER_TOKEN = 32
+
+
+def _summary_max_tokens(payload: dict) -> int:
+    """Calculate the actual max_tokens value that will be used in a summary request,
+    accounting for thinking budget if enabled."""
+    base = _SUMMARY_BASE_MAX_TOKENS
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        return max(base, int(thinking.get("budget_tokens", 0)) + 4000)
+    return base
 
 
 def _window_budget(budget: int, overhead: str) -> int:
@@ -650,10 +659,9 @@ class RollingCompressor:
             convo[-1] = last
 
         model = self.summarizer_model or payload.get("model", LEGACY_DEFAULT_MODEL)
-        max_tokens = 16000
         body = {
             "model": model,
-            "max_tokens": max_tokens,
+            "max_tokens": _summary_max_tokens(payload),
             "stream": True,
             "messages": convo + [{"role": "user", "content": NATIVE_COMPACT_PROMPT}],
         }
@@ -667,7 +675,6 @@ class RollingCompressor:
         thinking = payload.get("thinking")
         if isinstance(thinking, dict) and thinking.get("type") == "enabled":
             body["thinking"] = thinking
-            body["max_tokens"] = max(max_tokens, int(thinking.get("budget_tokens", 0)) + 4000)
         return body
 
     def _native_summary(self, body: dict, auth_headers: dict) -> str:
@@ -841,7 +848,8 @@ class RollingCompressor:
         else fold it window by window, each window opening with the running
         summary exactly the way an injected conversation does."""
         overhead = estimate_tokens({k: payload.get(k) for k in ("system", "tools")})
-        budget = _window_budget(SUMMARIZE_MAX_TOKENS - overhead - _SUMMARY_ALLOWANCE,
+        summary_allowance = _summary_max_tokens(payload)
+        budget = _window_budget(SUMMARIZE_MAX_TOKENS - overhead - summary_allowance,
                                 "the session's system prompt and tools")
         windows = self._plan_windows(messages, 0, cut, budget, estimate_tokens)
         # Summed per message, the way the windows were planned.
@@ -880,7 +888,7 @@ class RollingCompressor:
         """Flattened summary of messages[start:cut], folded in windows when one
         prompt would exceed SUMMARIZE_MAX_TOKENS."""
         budget = _window_budget(
-            SUMMARIZE_MAX_TOKENS - len(SUMMARIZE_PROMPT) // 4 - _SUMMARY_ALLOWANCE,
+            SUMMARIZE_MAX_TOKENS - len(SUMMARIZE_PROMPT) // 4 - _SUMMARY_BASE_MAX_TOKENS,
             "the summarize prompt")
         windows = self._plan_windows(
             messages, start, cut, budget,
