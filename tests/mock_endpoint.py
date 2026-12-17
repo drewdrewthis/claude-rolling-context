@@ -75,6 +75,7 @@ class Handler(BaseHTTPRequestHandler):
             "convo_chars": len(json.dumps(msgs)),
             "compaction": is_compaction,
             "carries_summary": any(SUMMARY_MARKER in json.dumps(m) for m in msgs),
+            "cache_control": "cache_control" in json.dumps(msgs),
         })
 
         if STRICT:

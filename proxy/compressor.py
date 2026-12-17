@@ -28,6 +28,7 @@ import gzip
 import json
 import os
 import ssl
+import time
 import logging
 import http.client
 from urllib.parse import urlparse
@@ -63,6 +64,82 @@ LEGACY_DEFAULT_MODEL = "claude-haiku-4-5-20251001"
 # is still far cheaper than a session that never compresses again.
 FALLBACK_MODEL = os.environ.get("ROLLING_CONTEXT_FALLBACK_MODEL") or "claude-sonnet-5"
 
+# Largest single summarize request, in estimated tokens. Native mode clones the
+# history up to the cut, so once a transcript outgrew the model's window every
+# attempt 400'd ("prompt is too long: 1297452 tokens > 1000000 maximum"),
+# cooled down, and the session went upstream uncompressed at ~1M tokens. Over
+# this budget the history is summarized in windows instead, folding a running
+# summary forward (#14).
+SUMMARIZE_MAX_TOKENS = int(os.environ.get("ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS") or 500_000)
+# Room left in every window for the running summary (output is capped at 16K
+# tokens) plus the compaction prompt.
+_SUMMARY_ALLOWANCE = 20_000
+# Rate limits on the summarize call are usually momentary. Retrying here beats
+# a cooldown during which the session goes upstream uncompressed.
+SUMMARIZE_RETRIES = int(os.environ.get("ROLLING_CONTEXT_SUMMARIZE_RETRIES") or 3)
+# A retry-after longer than this means the account's window is spent; waiting
+# it out in a background thread helps nobody, so the caller cools down for it.
+RETRY_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_RETRY_MAX_WAIT") or 120)
+_RETRY_STATUSES = (429, 529)
+# Images are billed by pixel area, not by base64 length (~1.6K tokens for a
+# full-size screenshot); counting their bytes would read one screenshot as
+# 300K tokens.
+_IMAGE_TOKENS = 1600
+
+
+class SummarizerRateLimited(RuntimeError):
+    """The summarizer is still rate limited after retrying; retry_after is how
+    long upstream asked us to wait (seconds), when it said."""
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _image_bytes(obj):
+    """(base64 bytes, image count) for every base64 image nested in obj."""
+    total, count = 0, 0
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            source = cur.get("source")
+            if (cur.get("type") == "image" and isinstance(source, dict)
+                    and isinstance(source.get("data"), str)):
+                total += len(source["data"])
+                count += 1
+                continue
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    return total, count
+
+
+def estimate_tokens(obj, serialized_len=None) -> int:
+    """Conservative token estimate for a request body or a piece of one.
+
+    JSON bytes / 4 over-reads text slightly (escapes, keys) — measured against
+    the API, a 5.86 MB compaction body was 1.30M tokens, this says 1.46M — and
+    over-reading is the safe side for a ceiling. Pass serialized_len when the
+    body was already encoded so a multi-MB history is not dumped twice.
+    """
+    if serialized_len is None:
+        serialized_len = len(json.dumps(obj))
+    image_bytes, images = _image_bytes(obj)
+    return max(0, serialized_len - image_bytes) // 4 + images * _IMAGE_TOKENS
+
+
+def _retry_after(resp):
+    try:
+        value = resp.getheader("retry-after")
+    except AttributeError:
+        return None
+    try:
+        return max(0.0, float(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
 ssl_ctx = endpoints.outbound_ssl_context()
 
 _parsed_summarizer = urlparse(SUMMARIZER_BASE_URL)
@@ -87,6 +164,41 @@ def _summarizer_conn(timeout=600):
             _SUMMARIZER_PORT or 80,
             timeout=timeout,
         )
+
+
+def _post_summarizer(path: str, req_body: bytes, headers: dict, timeout: int) -> bytes:
+    """POST one summarize request and return the body of its 200.
+
+    429/529 are retried up to SUMMARIZE_RETRIES times, waiting what
+    retry-after asks (else 5s, 10s, 20s ...). A retry-after past
+    RETRY_MAX_WAIT is not waited out: SummarizerRateLimited carries it so the
+    caller cools the conversation down for that long instead.
+    """
+    attempt = 0
+    while True:
+        conn = _summarizer_conn(timeout=timeout)
+        conn.request("POST", path, body=req_body, headers=headers)
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        conn.close()
+        if resp_body[:2] == b"\x1f\x8b":  # upstream gzipped despite identity
+            resp_body = gzip.decompress(resp_body)
+        if resp.status == 200:
+            return resp_body
+
+        error = resp_body.decode("utf-8", errors="replace")
+        message = f"Summarization API returned {resp.status}: {error[:500]}"
+        if resp.status not in _RETRY_STATUSES:
+            raise RuntimeError(message)
+        wait = _retry_after(resp)
+        if attempt >= SUMMARIZE_RETRIES or (wait is not None and wait > RETRY_MAX_WAIT):
+            raise SummarizerRateLimited(message, retry_after=wait)
+        if wait is None:
+            wait = min(RETRY_MAX_WAIT, 5.0 * 2 ** attempt)
+        attempt += 1
+        log.warning(f"Summarizer returned {resp.status}; retry {attempt}/"
+                    f"{SUMMARIZE_RETRIES} in {wait:.0f}s")
+        time.sleep(wait)
 
 
 def _join_path(upstream_path: str, request_path: str) -> str:
@@ -442,19 +554,30 @@ class RollingCompressor:
                         count += 1
         return count
 
-    def _summarize_native(self, payload: dict, messages: list, cut: int, auth_headers: dict) -> str:
+    def _summarize_native(self, payload: dict, messages: list, cut: int, auth_headers: dict,
+                          cache_prefix: bool = True) -> str:
         """Send the session's own request shape with a compact instruction.
 
         The conversation prefix is identical to what Claude Code just sent, so
         upstream serves it from the prompt cache, and subscription OAuth
         classification sees genuine Claude Code session traffic.
         """
-        convo = list(messages[:cut])
+        return self._native_summary(
+            self._native_body(payload, messages[:cut], cache_prefix), auth_headers)
+
+    def _native_body(self, payload: dict, convo: list, cache_prefix: bool = True) -> dict:
+        """The session's request with convo as history and the compact prompt last.
+
+        cache_prefix=False skips our breakpoint: on a prefix nothing will read
+        again (a cold cache, a later fold window) it would only buy a cache
+        WRITE of the whole thing at 1.25-2x.
+        """
+        convo = list(convo)
 
         # Place a cache breakpoint on the last conversation message (budget
         # permitting, max 4 per request) so the lookup reads the deepest
         # cache entry created by earlier chat requests.
-        if convo and self._count_breakpoints(payload, convo) < 4:
+        if cache_prefix and convo and self._count_breakpoints(payload, convo) < 4:
             last = copy.deepcopy(convo[-1])
             c = last.get("content")
             if isinstance(c, str):
@@ -486,7 +609,13 @@ class RollingCompressor:
         if isinstance(thinking, dict) and thinking.get("type") == "enabled":
             body["thinking"] = thinking
             body["max_tokens"] = max(max_tokens, int(thinking.get("budget_tokens", 0)) + 4000)
+        return body
 
+    def _native_summary(self, body: dict, auth_headers: dict) -> str:
+        """Run one native compaction body, retrying once on FALLBACK_MODEL when
+        the session's model answers with no text."""
+        model = body["model"]
+        max_tokens = 16000
         summary, diag = self._native_request(body, auth_headers)
         if summary:
             return summary
@@ -525,18 +654,7 @@ class RollingCompressor:
             f"model={body['model']} messages={len(body['messages'])} ({len(req_body):,} bytes)"
         )
 
-        conn = _summarizer_conn()
-        conn.request("POST", summarizer_path, body=req_body, headers=headers)
-        resp = conn.getresponse()
-        resp_body = resp.read()
-        conn.close()
-        if resp_body[:2] == b"\x1f\x8b":  # upstream gzipped despite identity
-            resp_body = gzip.decompress(resp_body)
-
-        if resp.status != 200:
-            error = resp_body.decode("utf-8", errors="replace")
-            raise RuntimeError(f"Summarization API returned {resp.status}: {error[:500]}")
-
+        resp_body = _post_summarizer(summarizer_path, req_body, headers, timeout=600)
         text, diag = _parse_message_stream(resp_body)
         usage = diag.get("usage") or {}
         log.info(
@@ -546,6 +664,158 @@ class RollingCompressor:
             f"output={diag.get('output_tokens', 0):,} stop={diag.get('stop_reason')}"
         )
         return text.strip(), diag
+
+    # ------------------------------------------------------------------
+    # Folding: a history too big for one summarize request (#14)
+    # ------------------------------------------------------------------
+
+    def _plan_windows(self, messages: list, start: int, end: int, budget: int, cost) -> list:
+        """Split messages[start:end] into consecutive (s, e) windows of <= budget.
+
+        A window ends where the next one can start: preferably a clean cut
+        (plain user message after a turn with no tool_use), else any user
+        message (_detached repairs the tool pairs that cut splits). A long
+        agent tool loop has no clean cut for hundreds of messages, so
+        insisting on one would leave the window over budget. A lone message
+        over budget becomes its own window.
+        """
+        windows = []
+        s = start
+        while s < end:
+            used, i = 0, s
+            clean = user = None
+            while i < end:
+                c = cost(messages[i])
+                if i > s and used + c > budget:
+                    break
+                used += c
+                i += 1
+                if i < end and messages[i].get("role") == "user":
+                    user = i
+                    if (not self._has_tool_result(messages[i])
+                            and not self._has_tool_use(messages[i - 1])):
+                        clean = i
+            e = end if i >= end else (clean or user or i)
+            windows.append((s, e))
+            s = e
+        return windows
+
+    def _detached(self, window: list) -> list:
+        """Make a window valid on its own: a tool_result whose tool_use sits in
+        the previous window, or a tool_use whose result sits in the next one,
+        is a 400. Both become plain text; nothing is lost to the summary."""
+        if not window:
+            return window
+        window = list(window)
+        if self._has_tool_result(window[0]):
+            window[0] = self._textualized(window[0])
+        if self._has_tool_use(window[-1]):
+            window[-1] = self._textualized(window[-1])
+        return window
+
+    def _textualized(self, message: dict) -> dict:
+        blocks = []
+        for block in message.get("content") or []:
+            kind = block.get("type") if isinstance(block, dict) else None
+            if kind == "tool_use":
+                blocks.append({"type": "text", "text": (
+                    f"[Tool: {block.get('name', '?')}"
+                    f"({json.dumps(block.get('input', {}))})]")})
+            elif kind == "tool_result":
+                c = block.get("content", "")
+                if isinstance(c, list):
+                    c = "\n".join(sub.get("text", "") for sub in c
+                                  if isinstance(sub, dict) and sub.get("type") == "text")
+                blocks.append({"type": "text", "text": f"[Result: {c}]"})
+            elif kind in ("thinking", "redacted_thinking"):
+                # Signed for the exact turn it came from; that turn is changed.
+                continue
+            else:
+                blocks.append(block)
+        return dict(message, content=blocks or [{"type": "text", "text": "[empty]"}])
+
+    def _summarize_native_auto(self, payload: dict, messages: list, cut: int,
+                               auth_headers: dict, cache_prefix: bool = True) -> str:
+        """One native request when the history fits SUMMARIZE_MAX_TOKENS,
+        else fold it window by window, each window opening with the running
+        summary exactly the way an injected conversation does."""
+        overhead = estimate_tokens({k: payload.get(k) for k in ("system", "tools")})
+        budget = max(SUMMARIZE_MAX_TOKENS - overhead - _SUMMARY_ALLOWANCE, 10_000)
+        windows = self._plan_windows(messages, 0, cut, budget, estimate_tokens)
+        if len(windows) == 1:
+            return self._summarize_native(payload, messages, cut, auth_headers, cache_prefix)
+
+        log.info(f"History up to message {cut} exceeds the {SUMMARIZE_MAX_TOKENS:,}-token "
+                 f"summarize budget; folding in {len(windows)} windows")
+        summary = None
+        for n, (s, e) in enumerate(windows, 1):
+            convo = self._detached(messages[s:e])
+            if summary is not None:
+                convo = self._summary_pair(summary) + convo
+            # Only window 1 is a prefix of what the session already cached.
+            body = self._native_body(payload, convo, cache_prefix=cache_prefix and n == 1)
+            summary = self._native_summary(body, auth_headers)
+            log.info(f"Fold window {n}/{len(windows)}: messages {s}-{e} -> "
+                     f"{len(summary):,} chars")
+        return summary
+
+    def _summarize_flattened_auto(self, messages: list, start: int, cut: int,
+                                  existing_summary: str, auth_headers: dict,
+                                  session_model: str) -> str:
+        """Flattened summary of messages[start:cut], folded in windows when one
+        prompt would exceed SUMMARIZE_MAX_TOKENS."""
+        budget = max(SUMMARIZE_MAX_TOKENS - len(SUMMARIZE_PROMPT) // 4 - _SUMMARY_ALLOWANCE,
+                     10_000)
+        windows = self._plan_windows(
+            messages, start, cut, budget,
+            lambda m: len(self._messages_to_text([m])) // 4 + 1)
+        summary = existing_summary
+        for n, (s, e) in enumerate(windows, 1):
+            conversation_text = self._messages_to_text(messages[s:e])
+            prompt = SUMMARIZE_PROMPT.format(
+                existing_summary_section=self._existing_summary_section(summary),
+                conversation=conversation_text,
+            )
+            fold = f", window {n}/{len(windows)}" if len(windows) > 1 else ""
+            log.info(f"Summarizing {e - s} messages "
+                     f"({len(conversation_text):,} chars, flattened{fold})...")
+            summary = self._summarize_flattened(
+                prompt, auth_headers, model_override=session_model)
+        return summary
+
+    def _existing_summary_section(self, existing_summary: str) -> str:
+        if not existing_summary:
+            return ""
+        return (
+            "EXISTING ROLLING SUMMARY FROM PREVIOUS COMPRESSIONS "
+            "(integrate this timeline with the new conversation below — "
+            "keep all details, extend the timeline):\n"
+            f"{existing_summary}\n\n"
+        )
+
+    def _summary_pair(self, summary: str) -> list:
+        """The [summary, ack] prefix that replaces summarized history."""
+        return [
+            {
+                "role": "user",
+                "content": (
+                    f"{SUMMARY_MARKER}\n"
+                    f"{summary}\n"
+                    f"{SUMMARY_END_MARKER}\n\n"
+                    "The above is a chronological summary of our earlier conversation. "
+                    "All file paths, decisions, and code changes are preserved. "
+                    "Continue from where we left off."
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": (
+                    "I have the full context from our previous conversation — "
+                    "the timeline, all files modified, decisions made, and current state. "
+                    "Continuing from where we left off."
+                ),
+            },
+        ]
 
     # ------------------------------------------------------------------
     # Flattened mode: standalone request to a custom summarizer
@@ -596,18 +866,7 @@ class RollingCompressor:
             f"format={SUMMARIZER_FORMAT} model={model}"
         )
 
-        conn = _summarizer_conn(timeout=120)
-        conn.request("POST", path, body=req_body, headers=headers)
-        resp = conn.getresponse()
-        resp_body = resp.read()
-        conn.close()
-        if resp_body[:2] == b"\x1f\x8b":  # upstream gzipped despite identity
-            resp_body = gzip.decompress(resp_body)
-
-        if resp.status != 200:
-            error = resp_body.decode("utf-8", errors="replace")
-            raise RuntimeError(f"Summarization API returned {resp.status}: {error[:500]}")
-        data = json.loads(resp_body)
+        data = json.loads(_post_summarizer(path, req_body, headers, timeout=120))
 
         if SUMMARIZER_FORMAT == "openai":
             return data["choices"][0]["message"]["content"]
@@ -625,17 +884,23 @@ class RollingCompressor:
     # ------------------------------------------------------------------
 
     def compress(self, messages: list, auth_headers: dict, real_token_count: int = None,
-                 payload: dict = None) -> list:
+                 payload: dict = None, target_tokens: int = None,
+                 cache_prefix: bool = True) -> list:
         """Compress messages using rolling summarization (synchronous).
+
+        target_tokens overrides the verbatim tail size for this call (a cold
+        wake compresses harder); cache_prefix=False when the prompt cache is
+        known cold, so the summarize call does not pay to re-cache history.
 
         Returns the compressed message list, or None when there is nothing
         worth compressing (callers must not build a compression entry then)."""
+        target = target_tokens or self.target_tokens
         # Use real API token count to determine what fraction of content to keep
         if real_token_count and real_token_count > 0:
-            keep_ratio = self.target_tokens / real_token_count
+            keep_ratio = target / real_token_count
             log.info(
                 f"Keep ratio: {keep_ratio:.1%} "
-                f"(target={self.target_tokens:,} / real={real_token_count:,})"
+                f"(target={target:,} / real={real_token_count:,})"
             )
         else:
             # Fallback: keep half (conservative)
@@ -658,8 +923,8 @@ class RollingCompressor:
         use_native = NATIVE_MODE and payload is not None
         if use_native:
             try:
-                new_summary = self._summarize_native(
-                    payload, messages, keep_from_idx, auth_headers)
+                new_summary = self._summarize_native_auto(
+                    payload, messages, keep_from_idx, auth_headers, cache_prefix)
             except Exception as e:
                 if not NATIVE_FALLBACK:
                     raise
@@ -677,50 +942,14 @@ class RollingCompressor:
             if not to_compress:
                 log.info("Nothing to compress")
                 return None
-            conversation_text = self._messages_to_text(to_compress)
-            existing_section = ""
-            if existing_summary:
-                existing_section = (
-                    "EXISTING ROLLING SUMMARY FROM PREVIOUS COMPRESSIONS "
-                    "(integrate this timeline with the new conversation below — "
-                    "keep all details, extend the timeline):\n"
-                    f"{existing_summary}\n\n"
-                )
-            prompt = SUMMARIZE_PROMPT.format(
-                existing_summary_section=existing_section,
-                conversation=conversation_text,
-            )
-            log.info(
-                f"Summarizing {keep_from_idx - start_idx} messages "
-                f"({len(conversation_text):,} chars, flattened)..."
-            )
             session_model = (payload or {}).get("model", "") if NATIVE_FALLBACK else ""
-            new_summary = self._summarize_flattened(
-                prompt, auth_headers, model_override=session_model)
+            new_summary = self._summarize_flattened_auto(
+                messages, start_idx, keep_from_idx, existing_summary,
+                auth_headers, session_model)
 
         log.info(f"Summary generated: {len(new_summary):,} chars")
 
-        summary_message = {
-            "role": "user",
-            "content": (
-                f"{SUMMARY_MARKER}\n"
-                f"{new_summary}\n"
-                f"{SUMMARY_END_MARKER}\n\n"
-                "The above is a chronological summary of our earlier conversation. "
-                "All file paths, decisions, and code changes are preserved. "
-                "Continue from where we left off."
-            ),
-        }
-        ack_message = {
-            "role": "assistant",
-            "content": (
-                "I have the full context from our previous conversation — "
-                "the timeline, all files modified, decisions made, and current state. "
-                "Continuing from where we left off."
-            ),
-        }
-
-        compressed = [summary_message, ack_message] + recent_messages
+        compressed = self._summary_pair(new_summary) + recent_messages
 
         original_chars = self._count_chars(messages)
         compressed_chars = self._count_chars(compressed)

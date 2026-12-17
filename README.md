@@ -293,6 +293,14 @@ All settings via environment variables (all optional — defaults work great):
 | `ROLLING_CONTEXT_LOG_LEVEL` | `INFO` | `DEBUG` for per-request match detail (verbose, and it writes conversation content to disk) |
 | `ROLLING_CONTEXT_LOG_MAX_MB` | `10` | Rotate `rolling-context-debug.log` at this size |
 | `ROLLING_CONTEXT_LOG_BACKUPS` | `3` | Rotated files kept, so the log is capped at `(1 + backups) x max_mb` |
+| `ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS` | `500000` | Largest single summarize request (estimated). A longer history is summarized in windows, each folding in the summary so far, instead of 400ing "prompt is too long" forever |
+| `ROLLING_CONTEXT_SUMMARIZE_RETRIES` | `3` | Retries when the summarize call gets 429/529, waiting what `retry-after` asks (else 5s, 10s, 20s) |
+| `ROLLING_CONTEXT_RETRY_MAX_WAIT` | `120` | A `retry-after` longer than this is not waited out; the conversation cools down for that long instead |
+| `ROLLING_CONTEXT_FORWARD_CEILING` | `600000` | Never forward a request estimated over this many tokens; answer `prompt is too long` (so Claude Code compacts) and compress. `0` = no ceiling |
+| `ROLLING_CONTEXT_COLD_GAP` | `0` (off) | Seconds of idle after which the next request counts as a cold wake (prompt cache expired, ~3600). It is compressed *before* forwarding, so the cache re-write is small |
+| `ROLLING_CONTEXT_COLD_TARGET` | `TARGET / 2` | Recent-context size kept on a cold-wake compression |
+| `ROLLING_CONTEXT_COLD_MIN_TOKENS` | `TRIGGER` | Cold wakes below this size are forwarded as-is |
+| `ROLLING_CONTEXT_REPORT_REAL_USAGE` | *(off)* | `1` = add the tokens compression removed to the usage Claude Code sees (as cache reads), so its own auto-compact still fires on the real transcript size |
 
 ### Is it actually firing?
 
