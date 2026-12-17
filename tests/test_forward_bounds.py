@@ -6,6 +6,10 @@
      failed). The client gets Anthropic's "prompt is too long: N tokens > M"
      so Claude Code compacts, a compression starts, and the next turn — now
      injected and under the ceiling — goes through. count_tokens is exempt.
+     E-G. A refusal never wedges a session: with no compression coming (it
+     failed / is cooling down) or past the per-conversation refusal cap
+     (count or time), over-ceiling requests are forwarded as before.
+     H. The ceiling follows ROLLING_CONTEXT_FORWARD_CEILING.
   B. Cold wake (ROLLING_CONTEXT_COLD_GAP): the first request after an idle gap
      is compressed BEFORE it is forwarded, without a cache breakpoint on the
      summarize call, so the cold cache write is small.
@@ -90,14 +94,14 @@ class Proxy:
                 child.kill()
                 child.wait()
 
+    def health(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
+            return json.loads(r.read())
+
     def summary_ready(self, timeout=30):
         """Wait until a compression has a result; a failed worker's leftover
         entry does not count."""
-        def ready():
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
-                h = json.loads(r.read())
-            return h["ready_compressions"] >= 1
-        return wait_for(ready, timeout)
+        return wait_for(lambda: self.health()["ready_compressions"] >= 1, timeout)
 
     def requests(self):
         return [json.loads(l)["detail"] for l in open(self.log, encoding="utf-8")
@@ -121,10 +125,7 @@ def wait_for(pred, timeout=15):
 
 def ceiling_case(root):
     print("  A. forward ceiling")
-    # ~25K chars of history ≈ 6K estimated tokens, over a 4K ceiling.
-    with Proxy(root, "ceiling", mock_env={"MOCK_TOKENS_FROM_SIZE": "1"},
-               ROLLING_CONTEXT_FORWARD_CEILING="4000", ROLLING_CONTEXT_TRIGGER="1000",
-               ROLLING_CONTEXT_TARGET="300") as px:
+    with Proxy(root, "ceiling", mock_env={"MOCK_TOKENS_FROM_SIZE": "1"}, **_OVER) as px:
         base = conversation(30, "turn one")
         status, body = post(px.port, base)
         check("over-ceiling request refused with 400", status == 400, status)
@@ -141,9 +142,65 @@ def ceiling_case(root):
         turn2 = base + [{"role": "assistant", "content": "did it"},
                         {"role": "user", "content": "turn two"}]
         status, _ = post(px.port, turn2)
-        chat = [r for r in px.requests() if not r["compaction"] and "count_tokens" not in r["path"]]
+        chat = chat_requests(px)
         check("next turn forwarded, compressed", status == 200 and chat and chat[-1]["carries_summary"],
               status)
+
+
+# ~25K chars of history ≈ 6K estimated tokens, over a 4K ceiling.
+_OVER = {"ROLLING_CONTEXT_FORWARD_CEILING": "4000", "ROLLING_CONTEXT_TRIGGER": "1000",
+         "ROLLING_CONTEXT_TARGET": "300"}
+
+
+def chat_requests(px):
+    return [r for r in px.requests() if not r["compaction"] and "count_tokens" not in r["path"]]
+
+
+def ceiling_failure_case(root):
+    print("  E. ceiling: compression failed -> forwarded, not refused forever")
+    with Proxy(root, "ceiling-fail",
+               mock_env={"MOCK_TOKENS_FROM_SIZE": "1", "MOCK_COMPACTION_STATUS": "500"},
+               **_OVER) as px:
+        base = conversation(30, "turn one")
+        status, _ = post(px.port, base)
+        check("refused while its compression runs", status == 400, status)
+        check("the compression failed",
+              wait_for(lambda: any(r["compaction"] for r in px.requests())
+                       and px.health()["active_compressions"] == 0))
+        # Claude Code's own compaction request carries the same history.
+        status, _ = post(px.port, base)
+        check("next over-ceiling request forwarded during the cooldown",
+              status == 200 and len(chat_requests(px)) == 1, status)
+        status, _ = post(px.port, base)
+        check("and the one after", status == 200 and len(chat_requests(px)) == 2, status)
+
+
+def ceiling_cap_case(root, knob, value, refusals):
+    print(f"  {'F' if knob == 'MAX_REFUSALS' else 'G'}. ceiling: refusal cap "
+          f"ROLLING_CONTEXT_CEILING_{knob}={value}")
+    # The compression stays in flight for the whole case, so only the cap ends refusals.
+    with Proxy(root, f"ceiling-cap-{knob}",
+               mock_env={"MOCK_TOKENS_FROM_SIZE": "1", "MOCK_COMPACTION_DELAY": "30"},
+               **_OVER, **{f"ROLLING_CONTEXT_CEILING_{knob}": value}) as px:
+        base = conversation(30, "turn one")
+        statuses = [post(px.port, base)[0] for _ in range(refusals)]
+        check(f"refused {refusals}x while the compression is in flight",
+              statuses == [400] * refusals and not chat_requests(px), statuses)
+        if knob == "MAX_WAIT":
+            time.sleep(float(value) + 0.3)
+        status, _ = post(px.port, base)
+        check("past the cap: forwarded although still compressing",
+              status == 200 and len(chat_requests(px)) == 1
+              and px.health()["active_compressions"] == 1, status)
+
+
+def ceiling_env_case(root):
+    print("  H. ceiling follows ROLLING_CONTEXT_FORWARD_CEILING")
+    with Proxy(root, "ceiling-env", mock_env={"MOCK_TOKENS_FROM_SIZE": "1"},
+               **dict(_OVER, ROLLING_CONTEXT_FORWARD_CEILING="50000")) as px:
+        status, _ = post(px.port, conversation(30, "turn one"))
+        check("a raised ceiling forwards what 4000 refused",
+              status == 200 and len(chat_requests(px)) == 1, status)
 
 
 def cold_case(root):
@@ -229,6 +286,7 @@ def data(out):
 start = {"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 1}}}
 delta = {"type": "message_delta", "usage": {"output_tokens": 2, "cache_read_input_tokens": 1}}
 res = {}
+res["default forward ceiling is 800K estimated"] = server.FORWARD_CEILING == 800000
 
 crlf = "".join(f"event: {e['type']}\r\ndata:{json.dumps(e)}\r\n\r\n"
                for e in (start, {"type": "ping"})).encode()
@@ -291,6 +349,10 @@ def main():
     print("forward bounds, cold wakes, real usage")
     with tempfile.TemporaryDirectory() as root:
         ceiling_case(root)
+        ceiling_failure_case(root)
+        ceiling_cap_case(root, "MAX_REFUSALS", "2", 2)
+        ceiling_cap_case(root, "MAX_WAIT", "1", 1)
+        ceiling_env_case(root)
         cold_case(root)
         usage_case(root, report=True)
         usage_case(root, report=False)

@@ -161,9 +161,16 @@ MAX_CONCURRENT_COMPACTIONS = max(
 # its own reactive compaction, and starts a compression for the next turn.
 # The estimate over-reads (see compressor.estimate_tokens), so 800K estimated
 # is ~700K real: past anything a working rolling-context session reaches,
-# under a 1M window. A freshly restarted proxy holds no compressions yet, so a
-# huge live session is refused until its first compression lands.
+# under a 1M window. The cost: a 1M-window session between ~700K and 1M real
+# tokens that upstream would accept is refused instead; raise the ceiling (or
+# set 0) if that matters more than the runaway-cost bound.
 FORWARD_CEILING = int(os.environ.get("ROLLING_CONTEXT_FORWARD_CEILING") or "800000")
+# A refusal only helps while a compression is on its way: Claude Code's own
+# compaction request carries the same history and is refused too. So a
+# conversation is refused at most this many times, for at most this many
+# seconds, before over-ceiling requests are forwarded as before the ceiling.
+CEILING_MAX_REFUSALS = int(os.environ.get("ROLLING_CONTEXT_CEILING_MAX_REFUSALS") or "6")
+CEILING_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_CEILING_MAX_WAIT") or "300")
 # Opt-in cold-wake compression. The prompt cache lives ~1h; the first request
 # after a longer idle re-writes the whole context at 1.25-2x. With COLD_GAP
 # set (seconds), such a request over COLD_MIN_TOKENS is compressed down to
@@ -817,6 +824,56 @@ def _compress_cold(convo_key: str, current_messages: list, auth_headers: dict,
     return entry.get("pending") is not None or entry.get("prefix") is not None
 
 
+# Conversation key -> (refusals, time.time() of the first) since it last sent a
+# turn under the forward ceiling.
+_ceiling_refusals = {}
+_ceiling_lock = threading.Lock()
+
+
+def _is_compressing(convo_key: str) -> bool:
+    return any(e.get("owner") == convo_key and e["thread"] is not None
+               and e["thread"].is_alive() for e in list(store.compressions))
+
+
+def _refuse_over_ceiling(convo_key: str, current_messages: list, auth_headers: dict,
+                         tokens: int, payload: dict) -> bool:
+    """Decide an over-ceiling turn: True = answer prompt-too-long, False = forward.
+
+    Refuse only while a compression for this conversation is running or starts
+    now, and at most CEILING_MAX_REFUSALS times / CEILING_MAX_WAIT seconds.
+    Otherwise (compression failed, cooling down, not admitted, or the cap is
+    spent) every turn — Claude Code's own compaction included — would 400
+    forever, so forward instead."""
+    now = time.time()
+    with _ceiling_lock:
+        count, first = _ceiling_refusals.get(convo_key, (0, now))
+    if count >= CEILING_MAX_REFUSALS or now - first >= CEILING_MAX_WAIT:
+        log.error(
+            f"[MSG] ~{tokens:,} tokens is over the forward ceiling ({FORWARD_CEILING:,}), "
+            f"but this conversation was already refused {count}x over {now - first:.0f}s "
+            f"with no compression landing — FORWARDING ANYWAY (full cost)"
+        )
+        return False
+    reason = f"[MSG] ~{tokens:,} tokens is over the forward ceiling ({FORWARD_CEILING:,})"
+    started = (len(current_messages) >= 6 and _start_compression(
+        convo_key, current_messages, auth_headers, tokens, payload, reason) is not None)
+    if not (started or _is_compressing(convo_key)):
+        log.error(
+            f"{reason}, but no compression can run for this conversation (failed, "
+            f"cooling down, not admitted, or too short) — FORWARDING ANYWAY (full cost)"
+        )
+        return False
+    with _ceiling_lock:
+        _ceiling_refusals[convo_key] = (count + 1, first)
+        if len(_ceiling_refusals) > 512:
+            _ceiling_refusals.pop(next(iter(_ceiling_refusals)))
+    log.error(
+        f"{reason} — not forwarding (refusal {count + 1}/{CEILING_MAX_REFUSALS}); "
+        f"answering prompt-too-long so Claude Code compacts while this conversation compresses"
+    )
+    return True
+
+
 def _too_long_error(tokens: int) -> bytes:
     """Anthropic's own prompt-too-long error, numbers included: Claude Code
     parses "N tokens > M" from it to decide how much its compaction drops."""
@@ -1209,14 +1266,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     body = json.dumps(payload).encode()
                     out_tokens = estimate_tokens(current_messages, len(body))
 
-        if is_turn and FORWARD_CEILING and out_tokens > FORWARD_CEILING:
-            log.error(
-                f"[MSG] ~{out_tokens:,} tokens is over the forward ceiling "
-                f"({FORWARD_CEILING:,}) — not forwarding; answering prompt-too-long "
-                f"so Claude Code compacts, and compressing this conversation"
-            )
-            if len(current_messages) >= 6:
-                _maybe_compress(convo_key, current_messages, auth_headers, out_tokens, payload)
+        over_ceiling = is_turn and FORWARD_CEILING and out_tokens > FORWARD_CEILING
+        if is_turn and not over_ceiling:
+            with _ceiling_lock:
+                _ceiling_refusals.pop(convo_key, None)
+        if over_ceiling and _refuse_over_ceiling(
+                convo_key, current_messages, auth_headers, out_tokens, payload):
             error_body = _too_long_error(out_tokens)
             self.send_response(400)
             self.send_header("content-type", "application/json")

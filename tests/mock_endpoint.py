@@ -18,6 +18,8 @@ Env:
                          summary injected falls back under the trigger the way a
                          real one does. A constant makes every conversation
                          demand compaction forever, which is not a real workload.
+  MOCK_COMPACTION_STATUS answer compaction requests with this HTTP error status
+                         (e.g. 500), so tests can make every compression fail
 """
 import json
 import os
@@ -31,6 +33,7 @@ BIG_INPUT = int(os.environ.get("MOCK_INPUT_TOKENS", "150000"))
 STRICT = os.environ.get("MOCK_STRICT") == "1"
 COMPACTION_DELAY = float(os.environ.get("MOCK_COMPACTION_DELAY", "0") or 0)
 TOKENS_FROM_SIZE = os.environ.get("MOCK_TOKENS_FROM_SIZE") == "1"
+COMPACTION_STATUS = int(os.environ.get("MOCK_COMPACTION_STATUS", "0") or 0)
 
 # Native prompt carries the first, the flattened fallback prompt the second.
 COMPACTION_MARKERS = ("housekeeping request from me", "context compressor")
@@ -102,6 +105,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if is_compaction and COMPACTION_DELAY:
             time.sleep(COMPACTION_DELAY)
+
+        if is_compaction and COMPACTION_STATUS:
+            self._send(COMPACTION_STATUS, "application/json", json.dumps({
+                "type": "error", "error": {"type": "api_error",
+                                           "message": "mock compaction failure"}}).encode())
+            return
 
         reply = ("SUMMARY: the conversation so far, densely compacted."
                  if is_compaction else "ok")
