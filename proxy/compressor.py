@@ -90,6 +90,15 @@ _IMAGE_TOKENS = 1600
 _DOCUMENT_BYTES_PER_TOKEN = 32
 
 
+def _window_budget(budget: int, overhead: str) -> int:
+    """budget, refused when nothing is left for history after overhead."""
+    if budget <= 0:
+        raise RuntimeError(
+            f"ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS={SUMMARIZE_MAX_TOKENS:,} leaves no room for "
+            f"history after {overhead} and the summary allowance; raise it")
+    return budget
+
+
 class SummarizerRateLimited(RuntimeError):
     """The summarizer is still rate limited after retrying; retry_after is how
     long upstream asked us to wait (seconds), when it said."""
@@ -101,7 +110,8 @@ class SummarizerRateLimited(RuntimeError):
 
 def _binary_payload(obj):
     """(base64 bytes, tokens they really cost) over every base64 image or
-    document nested in obj."""
+    document nested in obj. A text-source document is plain text and stays in
+    the ordinary bytes/4 estimate."""
     total, tokens = 0, 0
     stack = [obj]
     while stack:
@@ -109,7 +119,7 @@ def _binary_payload(obj):
         if isinstance(cur, dict):
             source = cur.get("source")
             if (cur.get("type") in ("image", "document") and isinstance(source, dict)
-                    and isinstance(source.get("data"), str)):
+                    and source.get("type") == "base64" and isinstance(source.get("data"), str)):
                 total += len(source["data"])
                 tokens += (_IMAGE_TOKENS if cur["type"] == "image"
                            else len(source["data"]) // _DOCUMENT_BYTES_PER_TOKEN)
@@ -132,6 +142,13 @@ def estimate_tokens(obj, serialized_len=None) -> int:
         serialized_len = len(json.dumps(obj))
     binary_bytes, binary_tokens = _binary_payload(obj)
     return max(0, serialized_len - binary_bytes) // 4 + binary_tokens
+
+
+def _uncached(block):
+    """block without its cache_control breakpoint (a copy only when it has one)."""
+    if isinstance(block, dict) and "cache_control" in block:
+        return {k: v for k, v in block.items() if k != "cache_control"}
+    return block
 
 
 def _retry_after(resp):
@@ -573,11 +590,19 @@ class RollingCompressor:
     def _native_body(self, payload: dict, convo: list, cache_prefix: bool = True) -> dict:
         """The session's request with convo as history and the compact prompt last.
 
-        cache_prefix=False skips our breakpoint: on a prefix nothing will read
-        again (a cold cache, a later fold window) it would only buy a cache
-        WRITE of the whole thing at 1.25-2x.
+        cache_prefix=False sets no breakpoint and drops the ones the history
+        already carries: on a prefix nothing will read again (a cold cache, a
+        later fold window) any of them would only buy a cache WRITE of the
+        whole thing at 1.25-2x.
         """
         convo = list(convo)
+        if not cache_prefix:
+            payload = dict(payload)
+            for key in ("system", "tools"):
+                if isinstance(payload.get(key), list):
+                    payload[key] = [_uncached(b) for b in payload[key]]
+            convo = [dict(m, content=[_uncached(b) for b in m["content"]])
+                     if isinstance(m.get("content"), list) else m for m in convo]
 
         # Place a cache breakpoint on the last conversation message (budget
         # permitting, max 4 per request) so the lookup reads the deepest
@@ -649,6 +674,10 @@ class RollingCompressor:
     def _native_request(self, body: dict, auth_headers: dict):
         """POST one native compaction request; return (text, diagnostics)."""
         req_body = json.dumps(body).encode()
+        tokens = estimate_tokens(body, len(req_body))
+        if tokens > SUMMARIZE_MAX_TOKENS:
+            raise RuntimeError(f"Summarize request is ~{tokens:,} tokens, over "
+                               f"ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS={SUMMARIZE_MAX_TOKENS:,}")
         headers = _clean_headers(auth_headers)
         headers["content-length"] = str(len(req_body))
         headers["accept-encoding"] = "identity"
@@ -682,7 +711,7 @@ class RollingCompressor:
         message (_detached repairs the tool pairs that cut splits). A long
         agent tool loop has no clean cut for hundreds of messages, so
         insisting on one would leave the window over budget. A lone message
-        over budget becomes its own window.
+        over budget becomes its own window; the caller clips it.
         """
         windows = []
         s = start
@@ -718,6 +747,24 @@ class RollingCompressor:
             window[-1] = self._textualized(window[-1])
         return window
 
+    def _clipped(self, message: dict, budget: int) -> dict:
+        """A lone message bigger than any summarize request may be, as text
+        cut to fit the window: head and tail kept, the middle marked dropped."""
+        content = message.get("content", "")
+        if isinstance(content, str):
+            text = content
+        else:
+            text = "\n".join(b.get("text", "") for b in self._textualized(message)["content"]
+                             if isinstance(b, dict) and b.get("type") == "text")
+        # The budget is in estimate units (JSON bytes / 4); escapes make a
+        # char cost more than one byte, so scale the char allowance by that.
+        keep = int(budget * 4 * len(text) / max(1, len(json.dumps(text)))) - 100
+        if len(text) > keep:
+            half = max(0, keep // 2)
+            text = (text[:half] + "\n...[middle dropped: too large to summarize]...\n"
+                    + text[len(text) - half:])
+        return {"role": message.get("role", "user"), "content": [{"type": "text", "text": text}]}
+
     def _textualized(self, message: dict) -> dict:
         blocks = []
         for block in message.get("content") or []:
@@ -728,10 +775,16 @@ class RollingCompressor:
                     f"({json.dumps(block.get('input', {}))})]")})
             elif kind == "tool_result":
                 c = block.get("content", "")
+                media = []
                 if isinstance(c, list):
+                    # Images and documents are valid as plain user content;
+                    # dropping them would lose them from every summary.
+                    media = [sub for sub in c if isinstance(sub, dict)
+                             and sub.get("type") in ("image", "document")]
                     c = "\n".join(sub.get("text", "") for sub in c
                                   if isinstance(sub, dict) and sub.get("type") == "text")
                 blocks.append({"type": "text", "text": f"[Result: {c}]"})
+                blocks.extend(media)
             elif kind in ("thinking", "redacted_thinking"):
                 # Signed for the exact turn it came from; that turn is changed.
                 continue
@@ -745,18 +798,28 @@ class RollingCompressor:
         else fold it window by window, each window opening with the running
         summary exactly the way an injected conversation does."""
         overhead = estimate_tokens({k: payload.get(k) for k in ("system", "tools")})
-        budget = max(SUMMARIZE_MAX_TOKENS - overhead - _SUMMARY_ALLOWANCE, 10_000)
+        budget = _window_budget(SUMMARIZE_MAX_TOKENS - overhead - _SUMMARY_ALLOWANCE,
+                                "the session's system prompt and tools")
         windows = self._plan_windows(messages, 0, cut, budget, estimate_tokens)
-        if len(windows) == 1:
+        oversized = lambda s, e: e - s == 1 and estimate_tokens(messages[s]) > budget
+        if len(windows) == 1 and not oversized(*windows[0]):
             return self._summarize_native(payload, messages, cut, auth_headers, cache_prefix)
 
         log.info(f"History up to message {cut} exceeds the {SUMMARIZE_MAX_TOKENS:,}-token "
-                 f"summarize budget; folding in {len(windows)} windows")
+                 f"summarize budget; folding in {len(windows)} window(s)")
         summary = None
         for n, (s, e) in enumerate(windows, 1):
-            convo = self._detached(messages[s:e])
+            window = messages[s:e]
+            if oversized(s, e):
+                window = [self._clipped(window[0], budget)]
+            convo = self._detached(window)
             if summary is not None:
-                convo = self._summary_pair(summary) + convo
+                pair = self._summary_pair(summary)
+                if convo[0].get("role") == "system":
+                    # A system directive must follow a user message, not our
+                    # plain-assistant ack — same rule _inject's caller obeys.
+                    pair = pair[:1]
+                convo = pair + convo
             # Only window 1 is a prefix of what the session already cached.
             body = self._native_body(payload, convo, cache_prefix=cache_prefix and n == 1)
             summary = self._native_summary(body, auth_headers)
@@ -769,8 +832,9 @@ class RollingCompressor:
                                   session_model: str) -> str:
         """Flattened summary of messages[start:cut], folded in windows when one
         prompt would exceed SUMMARIZE_MAX_TOKENS."""
-        budget = max(SUMMARIZE_MAX_TOKENS - len(SUMMARIZE_PROMPT) // 4 - _SUMMARY_ALLOWANCE,
-                     10_000)
+        budget = _window_budget(
+            SUMMARIZE_MAX_TOKENS - len(SUMMARIZE_PROMPT) // 4 - _SUMMARY_ALLOWANCE,
+            "the summarize prompt")
         windows = self._plan_windows(
             messages, start, cut, budget,
             lambda m: len(self._messages_to_text([m])) // 4 + 1)
@@ -784,8 +848,18 @@ class RollingCompressor:
             fold = f", window {n}/{len(windows)}" if len(windows) > 1 else ""
             log.info(f"Summarizing {e - s} messages "
                      f"({len(conversation_text):,} chars, flattened{fold})...")
-            summary = self._summarize_flattened(
+            if len(prompt) // 4 > SUMMARIZE_MAX_TOKENS:
+                raise RuntimeError(
+                    f"Flattened summarize prompt is ~{len(prompt) // 4:,} tokens, over "
+                    f"ROLLING_CONTEXT_SUMMARIZE_MAX_TOKENS={SUMMARIZE_MAX_TOKENS:,}")
+            window_summary = self._summarize_flattened(
                 prompt, auth_headers, model_override=session_model)
+            # Replacing the running summary with an empty one would silently
+            # drop every earlier window from the result.
+            if not (window_summary or "").strip():
+                raise RuntimeError(f"Summarizer returned an empty summary for window "
+                                   f"{n}/{len(windows)}")
+            summary = window_summary
         return summary
 
     def _existing_summary_section(self, existing_summary: str) -> str:

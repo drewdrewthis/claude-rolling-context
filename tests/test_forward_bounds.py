@@ -67,11 +67,36 @@ class Proxy:
         home = fake_home(work, {"ROLLING_CONTEXT_UPSTREAM": f"http://127.0.0.1:{mock_port}"})
         env = clean_env(home, ROLLING_CONTEXT_PORT=str(self.port),
                         ROLLING_CONTEXT_MITM_PORT=str(free_port()), **knobs)
-        self.mock = subprocess.Popen([sys.executable, MOCK, str(mock_port), self.log],
-                                     env=dict(os.environ, **(mock_env or {})))
-        self.proxy = subprocess.Popen([sys.executable, "server.py"], cwd=PROXY, env=env,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        assert wait_port(mock_port) and wait_port(self.port), "processes did not start"
+        self.children = []
+        try:
+            self.children.append(subprocess.Popen(
+                [sys.executable, MOCK, str(mock_port), self.log],
+                env=dict(os.environ, **(mock_env or {}))))
+            self.children.append(subprocess.Popen(
+                [sys.executable, "server.py"], cwd=PROXY, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            assert wait_port(mock_port) and wait_port(self.port), "processes did not start"
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        for child in self.children:
+            child.terminate()
+        for child in self.children:
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    def summary_ready(self, timeout=30):
+        """Wait until a compression is stored and no worker is still running."""
+        def ready():
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
+                h = json.loads(r.read())
+            return h["stored_compressions"] >= 1 and h["active_compressions"] == 0
+        return wait_for(ready, timeout)
 
     def requests(self):
         return [json.loads(l)["detail"] for l in open(self.log, encoding="utf-8")
@@ -81,8 +106,7 @@ class Proxy:
         return self
 
     def __exit__(self, *a):
-        self.proxy.terminate()
-        self.mock.terminate()
+        self.close()
 
 
 def wait_for(pred, timeout=15):
@@ -112,7 +136,7 @@ def ceiling_case(root):
         status, _ = post(px.port, base, path="/v1/messages/count_tokens", stream=False)
         check("count_tokens is never refused", status == 200, status)
 
-        time.sleep(1)
+        check("compression stored before the next turn", px.summary_ready())
         turn2 = base + [{"role": "assistant", "content": "did it"},
                         {"role": "user", "content": "turn two"}]
         status, _ = post(px.port, turn2)
@@ -158,8 +182,7 @@ def usage_case(root, report):
     with Proxy(root, f"usage-{label[:3]}", mock_env={"MOCK_TOKENS_FROM_SIZE": "1"}, **knobs) as px:
         base = conversation(30, "turn one")
         post(px.port, base)
-        wait_for(lambda: any(r["compaction"] for r in px.requests()))
-        time.sleep(1)
+        check("compression stored before the next turn", px.summary_ready())
         turn2 = base + [{"role": "assistant", "content": "did it"},
                         {"role": "user", "content": "turn two"}]
         status, body = post(px.port, turn2)

@@ -42,6 +42,18 @@ def note(kind, detail):
         f.write(json.dumps({"kind": kind, "detail": detail}) + "\n")
 
 
+def has_breakpoint(payload):
+    """True when a cache_control field sits on a system block, a tool, or a
+    message content block — the places a breakpoint can go."""
+    blocks = list(payload.get("tools") or [])
+    if isinstance(payload.get("system"), list):
+        blocks += payload["system"]
+    for m in payload.get("messages") or []:
+        if isinstance(m.get("content"), list):
+            blocks += m["content"]
+    return any(isinstance(b, dict) and "cache_control" in b for b in blocks)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -75,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
             "convo_chars": len(json.dumps(msgs)),
             "compaction": is_compaction,
             "carries_summary": any(SUMMARY_MARKER in json.dumps(m) for m in msgs),
-            "cache_control": "cache_control" in json.dumps(msgs),
+            "cache_control": has_breakpoint(payload),
         })
 
         if STRICT:
