@@ -91,11 +91,12 @@ class Proxy:
                 child.wait()
 
     def summary_ready(self, timeout=30):
-        """Wait until a compression is stored and no worker is still running."""
+        """Wait until a compression has a result; a failed worker's leftover
+        entry does not count."""
         def ready():
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as r:
                 h = json.loads(r.read())
-            return h["stored_compressions"] >= 1 and h["active_compressions"] == 0
+            return h["ready_compressions"] >= 1
         return wait_for(ready, timeout)
 
     def requests(self):
@@ -204,6 +205,88 @@ def usage_case(root, report):
             check("usage passed through unchanged", hidden == 0, hidden)
 
 
+# Runs inside proxy/ with `import server`; prints {label: passed} as JSON.
+_UNIT_PROBE = r'''
+import json, threading, server
+from server import _UsageRewriter
+
+def run(stream, step):
+    r, out = _UsageRewriter(100), b""
+    for i in range(0, len(stream), step):
+        out += r.feed(stream[i:i + step])
+    return out + r.flush()
+
+def data(out):
+    parsed = []
+    for line in out.decode().split("\n"):
+        if line.startswith("data:"):
+            try:
+                parsed.append(json.loads(line[5:]))
+            except ValueError:
+                parsed.append(None)
+    return parsed
+
+start = {"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 1}}}
+delta = {"type": "message_delta", "usage": {"output_tokens": 2, "cache_read_input_tokens": 1}}
+res = {}
+
+crlf = "".join(f"event: {e['type']}\r\ndata:{json.dumps(e)}\r\n\r\n"
+               for e in (start, {"type": "ping"})).encode()
+outs = [run(crlf, n) for n in (1, 7, len(crlf))]
+res["CRLF stream: start event rewritten, any chunking"] = all(
+    data(o)[0]["message"]["usage"]["cache_read_input_tokens"] == 101 for o in outs)
+res["CRLF stream: nothing lost, LF out"] = all(
+    b"\r" not in o and [d["type"] for d in data(o)] == ["message_start", "ping"] for o in outs)
+
+cr_eof = f"event: message_delta\rdata: {json.dumps(delta)}\r\r".encode()
+out = run(cr_eof, len(cr_eof))
+res["CR-terminated last event rewritten at EOF"] = (
+    data(out) and data(out)[0]["usage"]["cache_read_input_tokens"] == 101)
+
+body = json.dumps(start)
+cut = body.index(",") + 1
+split = f"event: message_start\nid: 7\ndata: {body[:cut]}\ndata:{body[cut:]}\n\n".encode()
+out = run(split, 5)
+res["multi-line data: payload joined and rewritten"] = (
+    len(data(out)) == 1 and data(out)[0]["message"]["usage"]["cache_read_input_tokens"] == 101)
+res["multi-line data: other fields kept"] = (
+    out.startswith(b"event: message_start\nid: 7\n") and out.endswith(b"\n\n"))
+
+partial = b"event: message_start\ndata: {\"type\": \"message_start\""
+res["an incomplete last event passes through untouched"] = run(partial, 9) == partial
+
+# Admission: a stored summary that no longer matches (a rewind) must not
+# count as "already compressed" and defer this conversation behind the cap.
+server.MAX_CONCURRENT_COMPACTIONS = 1
+gate = threading.Event()
+server._do_background_compression = lambda *a, **k: gate.wait(10)
+busy = server.store.add(); busy["owner"] = "other"
+busy["thread"] = threading.Thread(target=gate.wait, args=(10,), daemon=True); busy["thread"].start()
+stale = server.store.add(); stale["owner"] = "me"
+stale["prefix"] = server.compressor._summary_pair("old summary")
+plain = [{"role": "user", "content": "rewound branch"}]
+injected = server.compressor._summary_pair("s") + plain
+res["injected summary: refresh deferred at the soft cap"] = (
+    server._start_compression("me", injected, {}, 10, {}, "probe") is None)
+res["no injected summary (stale entry only): admitted under the hard cap"] = (
+    server._start_compression("me", plain, {}, 10, {}, "probe") is not None)
+gate.set()
+print(json.dumps(res))
+'''
+
+
+def unit_case(root):
+    print("  D. SSE usage rewriter and admission (in-process)")
+    home = fake_home(os.path.join(root, "unit"), {})
+    out = subprocess.run([sys.executable, "-c", _UNIT_PROBE], cwd=PROXY,
+                         capture_output=True, text=True, env=clean_env(home), timeout=60)
+    if out.returncode != 0:
+        check("probe ran", False, (out.stderr.strip().splitlines() or ["?"])[-1])
+        return
+    for label, ok in json.loads(out.stdout.strip().splitlines()[-1]).items():
+        check(label, ok)
+
+
 def main():
     print("forward bounds, cold wakes, real usage")
     with tempfile.TemporaryDirectory() as root:
@@ -211,6 +294,7 @@ def main():
         cold_case(root)
         usage_case(root, report=True)
         usage_case(root, report=False)
+        unit_case(root)
     if _fails:
         print(f"\n{_fails} FAILED")
         sys.exit(1)

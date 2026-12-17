@@ -304,6 +304,145 @@ def main():
     check("no cache breakpoint on a cold prefix", not has_cache_control(FakeConn.sent[0]))
     check("compresses harder", len(cold) < len(normal), (len(cold), len(normal)))
 
+    edge_cases()
+    retry_after_forms()
+
+
+def roles(body):
+    return [m["role"] for m in body["messages"]]
+
+
+def edge_cases():
+    rc = compressor.RollingCompressor(target_tokens=2_000)
+    compressor.NATIVE_MODE = True
+    compressor.SUMMARIZE_MAX_TOKENS = 40_000
+
+    print("one message bigger than any summarize request: clipped, not refused")
+    msgs = ([{"role": "user", "content": "x" * 400_000},
+             {"role": "system", "content": "directive"},
+             {"role": "assistant", "content": "ok"}] + chat_history(5, 100))
+    reset()
+    out = rc.compress(msgs, {}, real_token_count=compressor.estimate_tokens(msgs), payload=payload_for(msgs))
+    check("compressed", out is not None)
+    worst = max(compressor.estimate_tokens(b) for b in FakeConn.sent)
+    check("every request within the budget", worst <= compressor.SUMMARIZE_MAX_TOKENS, worst)
+    check("the clipped message says its middle was dropped",
+          "[middle dropped" in json.dumps(FakeConn.sent[0]["messages"][0]))
+
+    print("a window opening with a system directive: summary, then the directive, no ack")
+    check("window 2 is user summary, system, assistant",
+          len(FakeConn.sent) > 1 and roles(FakeConn.sent[1])[:3] == ["user", "system", "assistant"],
+          len(FakeConn.sent) > 1 and roles(FakeConn.sent[1])[:3])
+
+    print("a directive whose turn crosses the budget moves to the next window")
+    cost = lambda m: len(m["content"])
+    plan = [{"role": "user", "content": "u" * 10}, {"role": "system", "content": "s" * 10},
+            {"role": "assistant", "content": "a" * 100}, {"role": "user", "content": "u" * 10}]
+    windows = rc._plan_windows(plan, 0, len(plan), 50, cost)
+    check("no window but the last ends on a directive",
+          all(plan[e - 1]["role"] != "system" for s, e in windows[:-1]), windows)
+    check("the directive opens a window with its assistant turn",
+          any(plan[s]["role"] == "system" and e - s >= 2 and plan[s + 1]["role"] == "assistant"
+              for s, e in windows), windows)
+    check("windows cover the history in order",
+          windows[0][0] == 0 and windows[-1][1] == len(plan)
+          and all(a[1] == b[0] for a, b in zip(windows, windows[1:])), windows)
+
+    big = ([{"role": "user", "content": "u" * 60_000}, {"role": "system", "content": "directive"},
+            {"role": "assistant", "content": "a" * 200_000}] + chat_history(3, 100))
+    reset()
+    rc.compress(big, {}, real_token_count=compressor.estimate_tokens(big), payload=payload_for(big))
+    worst = max(compressor.estimate_tokens(b) for b in FakeConn.sent)
+    check("an over-budget directive + turn is clipped to the budget",
+          worst <= compressor.SUMMARIZE_MAX_TOKENS, worst)
+    check("no request has a directive right before the compaction prompt",
+          not any(roles(b)[-2:-1] == ["system"] for b in FakeConn.sent),
+          [roles(b) for b in FakeConn.sent])
+
+    print("clipping sizes the kept edges by their own encoding")
+    smiley = "\U0001F600"  # 12 JSON bytes each
+    text = smiley * 30_000 + "a" * 1_600_000 + smiley * 30_000
+    for budget in (10_000, 480_000):
+        clipped = rc._clipped({"role": "user", "content": text}, budget)
+        est = compressor.estimate_tokens(clipped)
+        check(f"escape-heavy edges stay within a {budget:,} budget", est <= budget, est)
+    clipped = rc._clipped({"role": "user", "content": "a" * 100_000}, 10_000)
+    kept = clipped["content"][0]["text"]
+    check("ASCII keeps nearly the whole budget",
+          38_000 < len(kept) <= 40_000 and kept.startswith("a") and kept.endswith("a"), len(kept))
+    check("a message that fits is not clipped",
+          rc._clipped({"role": "user", "content": "short"}, 10_000)["content"][0]["text"] == "short")
+
+    print("an image inside a tool result survives textualizing")
+    m = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+        {"type": "text", "text": "see"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}]}]}
+    blocks = rc._textualized(m)["content"]
+    check("text result plus the image block", [b["type"] for b in blocks] == ["text", "image"],
+          [b["type"] for b in blocks])
+    check("result text kept", "[Result: see]" in blocks[0]["text"], blocks[0]["text"])
+
+    print("no room for history after overhead: refused with a clear error")
+    for limit in (100, 0, -5):
+        compressor.SUMMARIZE_MAX_TOKENS = limit
+        try:
+            rc._summarize_native_auto(payload_for(msgs), msgs, 4, {})
+            err = None
+        except RuntimeError as e:
+            err = str(e)
+        check(f"SUMMARIZE_MAX_TOKENS={limit} raises", err and "leaves no room" in err, err)
+
+    print("an empty window summary aborts the fold instead of dropping history")
+    compressor.SUMMARIZE_MAX_TOKENS = 30_000
+    compressor.NATIVE_MODE = False
+    answers = iter(["A", "", "C", "D", "E", "F", "G", "H"])
+    flat = lambda body: FakeResponse(200, json.dumps(
+        {"content": [{"type": "text", "text": next(answers)}]}).encode())
+    msgs = chat_history(60, 2_000)
+    reset(*([flat] * 20))
+    try:
+        rc.compress(msgs, {}, real_token_count=compressor.estimate_tokens(msgs), payload=payload_for(msgs))
+        err = None
+    except RuntimeError as e:
+        err = str(e)
+    check("raises on window 2", err and "empty summary for window 2/" in err, err)
+    check("stopped there", len(FakeConn.sent) == 2, len(FakeConn.sent))
+    compressor.NATIVE_MODE = True
+    compressor.SUMMARIZE_MAX_TOKENS = 500_000
+
+
+def retry_after_forms():
+    print("retry-after: seconds, HTTP-date, and nonsense")
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+    ra = lambda v: compressor._retry_after(FakeResponse(429, b"", {"retry-after": v}))
+    check("seconds", ra("7") == 7.0, ra("7"))
+    check("negative clamps to 0", ra("-3") == 0.0, ra("-3"))
+    for bad in ("inf", "-inf", "nan", "1e400", "soon"):
+        check(f"{bad!r} is treated as missing", ra(bad) is None, ra(bad))
+    future = format_datetime(datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True)
+    check("an HTTP-date an hour out is ~3600s", 3590 < (ra(future) or 0) <= 3600, ra(future))
+    past = format_datetime(datetime.now(timezone.utc) - timedelta(hours=1), usegmt=True)
+    check("an HTTP-date in the past is 0", ra(past) == 0.0, ra(past))
+
+    rc = compressor.RollingCompressor(target_tokens=2_000)
+    msgs = chat_history(10, 500)
+    SLEEPS.clear()
+    reset(FakeResponse(429, b"{}", {"retry-after": "inf"}), None)
+    text = rc._summarize_native(payload_for(msgs), msgs, len(msgs) - 1, {})
+    check("retry-after: inf backs off like a missing header", text == "SUMMARY-2" and SLEEPS == [5.0],
+          (text, SLEEPS))
+    SLEEPS.clear()
+    reset(FakeResponse(429, b"{}", {"retry-after": future}))
+    try:
+        rc._summarize_native(payload_for(msgs), msgs, len(msgs) - 1, {})
+        err = None
+    except compressor.SummarizerRateLimited as e:
+        err = e
+    check("a far HTTP-date cools down instead of retrying in 5s",
+          err is not None and SLEEPS == [] and 3590 < (err.retry_after or 0) <= 3600,
+          (SLEEPS, err and err.retry_after))
+
     if _fails:
         print(f"\n{_fails} FAILED")
         sys.exit(1)

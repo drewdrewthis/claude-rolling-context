@@ -745,10 +745,10 @@ def _start_compression(convo_key: str, current_messages: list, auth_headers: dic
         # are admitted up to a hard ceiling. Making the cap absolute
         # reintroduced #8 in a new form — measured: with 5 other
         # conversations running, the sixth never compressed at all.
-        has_usable = any(
-            e.get("owner") == convo_key and e.get("prefix") is not None
-            for e in store.compressions
-        )
+        # "Usable" means this request carries an injected summary, not that
+        # the store holds one for this key: after a rewind the stored chain
+        # no longer matches, and the request is as cold as a new one.
+        has_usable = compressor._has_summary(current_messages)
         cooldown_left = _cooldown_remaining(convo_key)
         if mine_compressing:
             log.info(f"{reason}, but this conversation is already "
@@ -855,40 +855,52 @@ class _UsageRewriter:
             self._pending = data + held
             return b""
         done, self._pending = data[:end + 2], data[end + 2:] + held
+        return self._rewrite(done)
+
+    def flush(self) -> bytes:
+        # At EOF a held CR ends its line, which can complete a last event.
+        rest, self._pending = _lf(self._pending), b""
+        end = rest.rfind(b"\n\n")
+        if end < 0:
+            return rest
+        return self._rewrite(rest[:end + 2]) + rest[end + 2:]
+
+    def _rewrite(self, done: bytes) -> bytes:
+        """Whole LF-delimited events, with usage adjusted where it applies."""
         if b'"message_start"' not in done and b'"message_delta"' not in done:
             return done
         return b"".join(self._event(e + b"\n\n") for e in done[:-2].split(b"\n\n"))
 
-    def flush(self) -> bytes:
-        rest, self._pending = self._pending, b""
-        return _lf(rest)
-
     def _event(self, event: bytes) -> bytes:
         lines = event.split(b"\n")
-        for i, line in enumerate(lines):
-            if not line.startswith(b"data:"):
-                continue
-            try:
-                data = json.loads(line[5:])  # the space after the colon is optional
-            except ValueError:
-                return event
-            kind = data.get("type") if isinstance(data, dict) else None
-            if kind == "message_start":
-                usage = (data.get("message") or {}).get("usage")
-            elif kind == "message_delta":
-                usage = data.get("usage")
-                # A delta without the field leaves Claude Code on the start value.
-                if not isinstance(usage, dict) or "cache_read_input_tokens" not in usage:
-                    usage = None
-            else:
+        # SSE joins an event's data fields with newlines; a gateway may split
+        # one JSON payload across several. The space after the colon is optional.
+        data_at = [i for i, line in enumerate(lines) if line.startswith(b"data:")]
+        if not data_at:
+            return event
+        payload = b"\n".join(
+            lines[i][6:] if lines[i][5:6] == b" " else lines[i][5:] for i in data_at)
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return event
+        kind = data.get("type") if isinstance(data, dict) else None
+        if kind == "message_start":
+            usage = (data.get("message") or {}).get("usage")
+        elif kind == "message_delta":
+            usage = data.get("usage")
+            # A delta without the field leaves Claude Code on the start value.
+            if not isinstance(usage, dict) or "cache_read_input_tokens" not in usage:
                 usage = None
-            if not isinstance(usage, dict):
-                return event
-            usage["cache_read_input_tokens"] = (
-                (usage.get("cache_read_input_tokens") or 0) + self.hidden)
-            lines[i] = b"data: " + json.dumps(data).encode()
-            return b"\n".join(lines)
-        return event
+        else:
+            usage = None
+        if not isinstance(usage, dict):
+            return event
+        usage["cache_read_input_tokens"] = (
+            (usage.get("cache_read_input_tokens") or 0) + self.hidden)
+        lines[data_at[0]] = b"data: " + json.dumps(data).encode()
+        drop = set(data_at[1:])
+        return b"\n".join(line for i, line in enumerate(lines) if i not in drop)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -1070,6 +1082,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "total_tokens_saved": compressor.total_tokens_saved,
             "stored_compressions": len(store.compressions),
             "active_compressions": active,
+            # Entries holding a result (pending or promoted). A failed worker
+            # leaves an entry behind too, so stored_compressions can't say this.
+            "ready_compressions": sum(
+                1 for e in store.compressions
+                if e["pending"] is not None or e["prefix"] is not None),
             # In-flight client requests (streams included). The start hook
             # refuses to replace a proxy while this is non-zero.
             "active_requests": _inflight,

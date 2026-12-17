@@ -24,8 +24,11 @@ Pure stdlib — no external dependencies.
 """
 
 import copy
+import datetime
+import email.utils
 import gzip
 import json
+import math
 import os
 import ssl
 import time
@@ -99,6 +102,20 @@ def _window_budget(budget: int, overhead: str) -> int:
     return budget
 
 
+def _encoded_fit(text: str, limit: int) -> int:
+    """Longest prefix of text whose JSON string encoding (quotes excluded)
+    is at most limit bytes. Every char encodes to at least one byte, so the
+    answer is at most limit; a binary search keeps a multi-MB text cheap."""
+    lo, hi = 0, min(len(text), max(0, limit))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(text[:mid])) - 2 <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 class SummarizerRateLimited(RuntimeError):
     """The summarizer is still rate limited after retrying; retry_after is how
     long upstream asked us to wait (seconds), when it said."""
@@ -152,14 +169,26 @@ def _uncached(block):
 
 
 def _retry_after(resp):
+    """Seconds retry-after asks for: delay-seconds or an HTTP-date (RFC 9110).
+    None when absent or unusable, so the caller backs off on its own; an
+    "inf" taken at face value would cool the conversation down forever."""
     try:
         value = resp.getheader("retry-after")
     except AttributeError:
         return None
-    try:
-        return max(0.0, float(value)) if value is not None else None
-    except ValueError:
+    if value is None:
         return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:  # RFC 9110 dates are GMT
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        seconds = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 ssl_ctx = endpoints.outbound_ssl_context()
@@ -711,16 +740,21 @@ class RollingCompressor:
         message (_detached repairs the tool pairs that cut splits). A long
         agent tool loop has no clean cut for hundreds of messages, so
         insisting on one would leave the window over budget. A lone message
-        over budget becomes its own window; the caller clips it.
+        over budget becomes its own window, and a system directive never ends
+        a window: it opens the next one together with the turn it steers. The
+        caller clips such a window's last message when it is over budget.
         """
         windows = []
         s = start
         while s < end:
             used, i = 0, s
             clean = user = None
+            # The running summary supplies the user before an opening directive;
+            # the turn after it must come along.
+            first = s + 1 if messages[s].get("role") == "system" else s
             while i < end:
                 c = cost(messages[i])
-                if i > s and used + c > budget:
+                if i > first and used + c > budget:
                     break
                 used += c
                 i += 1
@@ -730,6 +764,10 @@ class RollingCompressor:
                             and not self._has_tool_use(messages[i - 1])):
                         clean = i
             e = end if i >= end else (clean or user or i)
+            # Left last, a directive would be followed by the compaction prompt
+            # as a user turn; it moves to the next window instead.
+            while s < e - 1 and e < end and messages[e - 1].get("role") == "system":
+                e -= 1
             windows.append((s, e))
             s = e
         return windows
@@ -756,14 +794,19 @@ class RollingCompressor:
         else:
             text = "\n".join(b.get("text", "") for b in self._textualized(message)["content"]
                              if isinstance(b, dict) and b.get("type") == "text")
-        # The budget is in estimate units (JSON bytes / 4); escapes make a
-        # char cost more than one byte, so scale the char allowance by that.
-        keep = int(budget * 4 * len(text) / max(1, len(json.dumps(text)))) - 100
-        if len(text) > keep:
-            half = max(0, keep // 2)
-            text = (text[:half] + "\n...[middle dropped: too large to summarize]...\n"
-                    + text[len(text) - half:])
-        return {"role": message.get("role", "user"), "content": [{"type": "text", "text": text}]}
+        role = message.get("role", "user")
+        wrap = lambda t: {"role": role, "content": [{"type": "text", "text": t}]}
+        # The budget is in estimate units (JSON bytes / 4). Escapes make some
+        # chars cost up to 12 bytes, so each kept edge is sized by its own
+        # encoding: an average over the whole text under-counts escape-heavy
+        # edges around a plain middle.
+        if len(json.dumps(wrap(text))) <= budget * 4:
+            return wrap(text)
+        marker = "\n...[middle dropped: too large to summarize]...\n"
+        half = max(0, budget * 4 - len(json.dumps(wrap(marker)))) // 2
+        head = _encoded_fit(text, half)
+        tail = _encoded_fit(text[::-1], half)
+        return wrap(text[:head] + marker + text[len(text) - tail:])
 
     def _textualized(self, message: dict) -> dict:
         blocks = []
@@ -801,7 +844,8 @@ class RollingCompressor:
         budget = _window_budget(SUMMARIZE_MAX_TOKENS - overhead - _SUMMARY_ALLOWANCE,
                                 "the session's system prompt and tools")
         windows = self._plan_windows(messages, 0, cut, budget, estimate_tokens)
-        oversized = lambda s, e: e - s == 1 and estimate_tokens(messages[s]) > budget
+        # Summed per message, the way the windows were planned.
+        oversized = lambda s, e: sum(map(estimate_tokens, messages[s:e])) > budget
         if len(windows) == 1 and not oversized(*windows[0]):
             return self._summarize_native(payload, messages, cut, auth_headers, cache_prefix)
 
@@ -811,7 +855,10 @@ class RollingCompressor:
         for n, (s, e) in enumerate(windows, 1):
             window = messages[s:e]
             if oversized(s, e):
-                window = [self._clipped(window[0], budget)]
+                # A lone message, or a directive and its turn: clip the turn.
+                rest = window[:-1]
+                window = rest + [self._clipped(
+                    window[-1], budget - sum(map(estimate_tokens, rest)))]
             convo = self._detached(window)
             if summary is not None:
                 pair = self._summary_pair(summary)
