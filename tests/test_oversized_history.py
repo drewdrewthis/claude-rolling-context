@@ -159,6 +159,10 @@ def main():
     img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 1_200_000}}
     est = compressor.estimate_tokens([{"role": "user", "content": [img]}])
     check("a 1.2MB screenshot counts as an image, not 300K tokens", est < 2_000, est)
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                          "data": "A" * 6_700_000}}
+    est = compressor.estimate_tokens([{"role": "user", "content": [pdf]}])
+    check("a 5MB PDF does not read as 1.6M tokens", est < 300_000, est)
     est = compressor.estimate_tokens([{"role": "user", "content": "x" * 40_000}])
     check("text is ~bytes/4", 9_900 < est < 10_100, est)
 
@@ -274,6 +278,19 @@ def main():
         err = e
     check("a 400 is not retried", len(FakeConn.sent) == 1 and err is not None
           and not isinstance(err, compressor.SummarizerRateLimited))
+
+    print("third-party endpoint: a rate limit does not fall back to flattened")
+    compressor.NATIVE_FALLBACK = True
+    msgs = chat_history(10, 500)
+    reset(rate("3600"))
+    try:
+        rc.compress(msgs, {}, real_token_count=compressor.estimate_tokens(msgs), payload=payload_for(msgs))
+        err = None
+    except compressor.SummarizerRateLimited as e:
+        err = e
+    check("rate limit surfaces after one request", err is not None and len(FakeConn.sent) == 1,
+          len(FakeConn.sent))
+    compressor.NATIVE_FALLBACK = False
 
     print("cold-wake compression: no breakpoint, smaller tail")
     rc = compressor.RollingCompressor(target_tokens=8_000)

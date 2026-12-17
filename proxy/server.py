@@ -159,7 +159,11 @@ MAX_CONCURRENT_COMPACTIONS = max(
 # measured at 980K-997K tokens a request, each a cache write. Over the ceiling
 # the proxy answers "prompt is too long" itself, which Claude Code meets with
 # its own reactive compaction, and starts a compression for the next turn.
-FORWARD_CEILING = int(os.environ.get("ROLLING_CONTEXT_FORWARD_CEILING") or "600000")
+# The estimate over-reads (see compressor.estimate_tokens), so 800K estimated
+# is ~700K real: past anything a working rolling-context session reaches,
+# under a 1M window. A freshly restarted proxy holds no compressions yet, so a
+# huge live session is refused until its first compression lands.
+FORWARD_CEILING = int(os.environ.get("ROLLING_CONTEXT_FORWARD_CEILING") or "800000")
 # Opt-in cold-wake compression. The prompt cache lives ~1h; the first request
 # after a longer idle re-writes the whole context at 1.25-2x. With COLD_GAP
 # set (seconds), such a request over COLD_MIN_TOKENS is compressed down to
@@ -167,6 +171,9 @@ FORWARD_CEILING = int(os.environ.get("ROLLING_CONTEXT_FORWARD_CEILING") or "6000
 COLD_GAP = int(os.environ.get("ROLLING_CONTEXT_COLD_GAP") or "0")
 COLD_TARGET = int(os.environ.get("ROLLING_CONTEXT_COLD_TARGET") or str(TARGET_TOKENS // 2))
 COLD_MIN_TOKENS = int(os.environ.get("ROLLING_CONTEXT_COLD_MIN_TOKENS") or str(TRIGGER_TOKENS))
+# The cold request waits at most this long for its compression; after that it
+# is forwarded as-is and the compression lands for the next turn as usual.
+COLD_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_COLD_MAX_WAIT") or "90")
 # Opt-in: report the tokens compression removed back to Claude Code (as cache
 # reads in the response usage). Claude Code otherwise only ever sees the
 # compressed size, so its own auto-compact never fires while the transcript it
@@ -791,9 +798,21 @@ def _compress_cold(convo_key: str, current_messages: list, auth_headers: dict,
              f"{COLD_TARGET:,} before forwarding")
     entry = store.add()
     entry["owner"] = convo_key
-    _do_background_compression(entry, current_messages, auth_headers,
-                               real_token_count=tokens, payload=payload,
-                               target_tokens=COLD_TARGET, cache_prefix=False)
+    # A thread like any other compression, so the concurrency caps see it.
+    t = threading.Thread(
+        target=_do_background_compression,
+        args=(entry, current_messages, auth_headers),
+        kwargs={"real_token_count": tokens, "payload": payload,
+                "target_tokens": COLD_TARGET, "cache_prefix": False},
+        daemon=True,
+    )
+    entry["thread"] = t
+    t.start()
+    t.join(COLD_MAX_WAIT)
+    if t.is_alive():
+        log.info(f"[COLD] compression still running after {COLD_MAX_WAIT:.0f}s — "
+                 f"forwarding as-is; it applies from the next turn")
+        return False
     return entry.get("pending") is not None
 
 

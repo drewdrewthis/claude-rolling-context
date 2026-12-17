@@ -83,8 +83,11 @@ RETRY_MAX_WAIT = float(os.environ.get("ROLLING_CONTEXT_RETRY_MAX_WAIT") or 120)
 _RETRY_STATUSES = (429, 529)
 # Images are billed by pixel area, not by base64 length (~1.6K tokens for a
 # full-size screenshot); counting their bytes would read one screenshot as
-# 300K tokens.
+# 300K tokens. PDFs bill by page, and most of a PDF's bytes are fonts and
+# images: base64/32 still over-reads a typical PDF without letting one 5 MB
+# document trip the forward ceiling on its own.
 _IMAGE_TOKENS = 1600
+_DOCUMENT_BYTES_PER_TOKEN = 32
 
 
 class SummarizerRateLimited(RuntimeError):
@@ -96,23 +99,25 @@ class SummarizerRateLimited(RuntimeError):
         self.retry_after = retry_after
 
 
-def _image_bytes(obj):
-    """(base64 bytes, image count) for every base64 image nested in obj."""
-    total, count = 0, 0
+def _binary_payload(obj):
+    """(base64 bytes, tokens they really cost) over every base64 image or
+    document nested in obj."""
+    total, tokens = 0, 0
     stack = [obj]
     while stack:
         cur = stack.pop()
         if isinstance(cur, dict):
             source = cur.get("source")
-            if (cur.get("type") == "image" and isinstance(source, dict)
+            if (cur.get("type") in ("image", "document") and isinstance(source, dict)
                     and isinstance(source.get("data"), str)):
                 total += len(source["data"])
-                count += 1
+                tokens += (_IMAGE_TOKENS if cur["type"] == "image"
+                           else len(source["data"]) // _DOCUMENT_BYTES_PER_TOKEN)
                 continue
             stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
         elif isinstance(cur, list):
             stack.extend(v for v in cur if isinstance(v, (dict, list)))
-    return total, count
+    return total, tokens
 
 
 def estimate_tokens(obj, serialized_len=None) -> int:
@@ -125,8 +130,8 @@ def estimate_tokens(obj, serialized_len=None) -> int:
     """
     if serialized_len is None:
         serialized_len = len(json.dumps(obj))
-    image_bytes, images = _image_bytes(obj)
-    return max(0, serialized_len - image_bytes) // 4 + images * _IMAGE_TOKENS
+    binary_bytes, binary_tokens = _binary_payload(obj)
+    return max(0, serialized_len - binary_bytes) // 4 + binary_tokens
 
 
 def _retry_after(resp):
@@ -926,7 +931,9 @@ class RollingCompressor:
                 new_summary = self._summarize_native_auto(
                     payload, messages, keep_from_idx, auth_headers, cache_prefix)
             except Exception as e:
-                if not NATIVE_FALLBACK:
+                # A rate limit is the account, not the request shape: a
+                # flattened retry would only hit the same 429 again.
+                if not NATIVE_FALLBACK or isinstance(e, SummarizerRateLimited):
                     raise
                 # A third-party endpoint that choked on the cloned request
                 # shape. One flattened retry beats a 300s cooldown and a
